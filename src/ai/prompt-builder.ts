@@ -118,12 +118,12 @@ export class PromptBuilder {
     const preferences = trustedText(this.parts.items, "personal_instructions");
     if (preferences) blocks.push(`${PREFERENCES_LABEL}\n${preferences}`);
 
-    blocks.push(styleBlock(style, this.parts.answerShape));
+    blocks.push(styleBlock(style, this.parts.answerShape, this.parts.voice));
 
     const language = outputLanguageLine(outputLanguage ?? "");
     if (language) blocks.push(language);
 
-    blocks.push(outputSchema ? structuredOutputBlock(outputSchema) : PLAIN_OUTPUT_BLOCK);
+    blocks.push(outputSchema ? structuredOutputBlock(outputSchema, this.parts.answerShape, this.parts.voice) : PLAIN_OUTPUT_BLOCK);
     return blocks.join("\n\n");
   }
 
@@ -161,8 +161,8 @@ export class PromptBuilder {
     const { trigger, items } = this.parts;
     // A follow-up with no earlier turn to build on is just a typed question.
     const followsNothing = trigger === "follow_up" && !items.some((item) => item.source === "conversation");
-    const task = taskLineFor(followsNothing ? "typed" : trigger);
     const { answerShape, voice } = this.parts;
+    const task = taskLineFor(followsNothing ? "typed" : trigger, voice);
     const lines = [task];
     if (answerShape) lines.push(answerShapeLine(answerShape));
     if (voice) lines.push(voiceLine(voice));

@@ -15,6 +15,8 @@ export interface SuggestionMeta {
 /** What was asked, kept on the turn so Retry/Regenerate re-send the same request (UX-011). */
 export interface TurnRequest {
   trigger: AskTrigger;
+  /** Set on a regenerated turn: the trigger of the ask it repeats. */
+  originalTrigger?: AskTrigger;
   instruction?: string;
   captureScreen?: boolean;
   promptLabel?: string;

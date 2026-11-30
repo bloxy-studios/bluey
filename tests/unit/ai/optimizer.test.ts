@@ -227,3 +227,28 @@ describe("spoken and written answers carry only the words (AI-012)", () => {
     expect(optimized.content).toContain("Why it works");
   });
 });
+
+describe("cleaning never empties an answer", () => {
+  it("keeps an answer that is only an opener", () => {
+    const response = { id: "r", requestId: "q", modeId: "general", type: "answer", content: "Sure!", createdAt: "2026-11-29T00:00:00Z" } as const;
+    const style = { length: "concise", tone: "natural" } as never;
+    expect(optimizeResponse({ ...response }, { style, mode: { id: "general" } as never }).content.length).toBeGreaterThan(0);
+  });
+});
+
+describe("words to say keep their natural opener", () => {
+  it.each(["Absolutely, I'd start with the customer.", "Sure, I can walk you through that project.", "Of course, happy to explain my role there."])(
+    "keeps %j in a spoken answer",
+    (text) => {
+      expect(stripFillerOpeners(text, "spoken")).toBe(text);
+    },
+  );
+
+  it("still removes assistant filler from a spoken answer", () => {
+    expect(stripFillerOpeners("Great question! I led the migration.", "spoken")).toBe("I led the migration.");
+  });
+
+  it("still removes it from an explanation", () => {
+    expect(stripFillerOpeners("Sure! A mutex is a lock.", "explain")).toBe("A mutex is a lock.");
+  });
+});

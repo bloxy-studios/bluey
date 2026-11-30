@@ -31,6 +31,12 @@ export type AskTrigger =
 
 export interface AskInput {
   trigger: AskTrigger;
+  /**
+   * On Regenerate: the trigger of the ask being repeated. The answer is still
+   * "again, better", but what the question *is* (the screen on ⌘↵, the last
+   * thing heard on ⌘⇧↵) is read the way the original ask read it.
+   */
+  originalTrigger?: AskTrigger;
   /** Explicit user question (highest priority context). */
   instruction?: string;
   /** Pre-built native snapshot. When absent and `captureScreen` is true the engine builds one. */

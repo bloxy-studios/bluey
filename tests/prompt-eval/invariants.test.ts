@@ -54,8 +54,9 @@ describe.each(EVAL_CASES.map((evalCase) => [evalCase.id, evalCase] as const))(
     });
 
     it("requests the schema the intent routes to", () => {
-      const { system } = ask(evalCase);
-      expect(system).toContain(`"bluey_${evalCase.expect.schema.replace(/-/g, "_")}"`);
+      // The schema travels on the request; naming it in the prompt made models nest the reply under it.
+      const { request } = ask(evalCase);
+      expect(request.outputSchema?.name).toBe(`bluey_${evalCase.expect.schema.replace(/-/g, "_")}`);
     });
 
     it("states the question once: a heard one as untrusted context, a typed one right before the task", () => {

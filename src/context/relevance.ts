@@ -30,6 +30,8 @@ export interface IntentInput {
   detectedEvent?: DetectedEvent;
   /** What started the ask; ⌘⇧↵ and detected questions default to the spoken shape. */
   trigger?: AskTrigger;
+  /** The repeated ask's trigger, on Regenerate. */
+  originalTrigger?: AskTrigger;
   /** Injectable clock for the "year >= current" research cue. */
   now?: () => Date;
 }
@@ -69,8 +71,24 @@ const STACK_TRACE_MARKERS =
 const DEBUG_CUES =
   /\b(debug|fix (this|the|my) (bug|error|test|crash)|what'?s wrong with|why\b[^?\n]{0,60}\b(fail\w*|error\w*|bug\w*|crash\w*|throw\w*|broken|wrong|not work\w*|doesn'?t work))/i;
 
-const SYSTEM_DESIGN_CUES =
-  /\b(design (a|an|the) (system|url shortener|rate limiter|feed|chat|notification|search|cache|scheduler|queue)|system design|high[- ]level (architecture|design)|scal(e|ability|ing)|shard|load balanc|distributed|architecture for|design .{0,40}\b(like|similar to)\b)\b/i;
+/** An explicit design ask: counts in every mode. */
+const DESIGN_ASK_CUES =
+  /\b(design (a|an|the) (system|url shortener|rate limiter|feed|chat|notification|search|cache|scheduler|queue)|system design|high[- ]level (architecture|design)|architecture for|design .{0,40}\b(like|similar to)\b)\b/i;
+/**
+ * Everyday words that only hint at design. In a conversation I answer aloud
+ * (Interview, Sales…) they are just words: "helped the team scale its process"
+ * on screen once turned a behavioural answer into a six-section design document.
+ */
+const DESIGN_HINT_CUES = /\b(scal(e|ability|ing)|shard|load balanc|distributed)\b/i;
+
+function designCued(text: string, mode: BlueyMode): boolean {
+  if (DESIGN_ASK_CUES.test(text)) return true;
+  return !SPOKEN_SCHEMAS.has(mode.responseSchema) && DESIGN_HINT_CUES.test(text);
+}
+
+/** An outright request for code — the only coding cue in a question answered aloud. */
+const WRITE_CODE_CUES =
+  /\b(implement|write (a|the|some|me) (function|method|program|algorithm|query|code)|code (this|it|that) (up|out)?|leetcode)\b/i;
 
 const SUMMARIZE_CUES = /\b(summari[sz]e|recap|sum up|tl;?dr|key takeaways|meeting notes|wrap[- ]up)\b/i;
 
@@ -105,14 +123,20 @@ function screenLooksVisual(ocrText: string): boolean {
 
 const COMPARE_CUES =
   /\b(which (response|answer|option|one|version|approach|of (these|the two|the following two)) is (better|best|stronger|more|preferable|correct|right))|\b(compare|contrast)\b|\b(evaluate|assess|judge|rate|rank|grade) (the |these |both |the two |two )?(responses?|answers?|options?|versions?|outputs?|candidates?|models?)\b|\b(better|stronger|preferred|best) (response|answer|option|version|output)\b|\bresponse [ab]\b|\bversus\b|\bvs\.?\s/i;
+/** Comparison words that also open ordinary spoken questions. */
+const OPEN_COMPARE_WORDS = /\b(compare|contrast|versus)\b|\bvs\.?\s/gi;
 /** Two labelled candidates ("Response A" / "Response B", "Option 1" / "Option 2"). */
 const PAIR_LABEL = /\b(response|answer|option|version|output|candidate|model)\s*(a|b|1|2|one|two)\b/gi;
 const PAIR_VERB = /\b(better|best|prefer|preferred|evaluate|compare|rate|rank|judge|stronger|which)\b/i;
 
 const CHOICE_CUES =
   /\b(which (of the following|one|option|statement|choice|answer)|select (the|one|all|two|three|every|each)|choose (the|one|all|two|three)|pick (the|one)|multiple[- ]choice|(correct|best|right|most (accurate|appropriate|likely)) (answer|option|choice|statement)|best describes|all that apply|which .{0,30}\b(true|false|correct|incorrect)\b)/i;
-/** Lettered options — (A) / A. / a: — and the radio or checkbox glyphs OCR reads off a form. */
-const OPTION_MARKER = /^\s*(?:\(?([A-Ea-e])[).:]|([☐☑○◯◻□●•▢◉]))\s+\S/gm;
+/**
+ * Lettered options — (A) / A. / a: — and the radio or checkbox glyphs OCR reads
+ * off a form. Not "•" or "●": those are ordinary list bullets, and two of them
+ * on a page made any ⌘↵ answer a multiple-choice pick.
+ */
+const OPTION_MARKER = /^\s*(?:\(?([A-Ea-e])[).:]|([☐☑○◯◻□▢◉]))\s+\S/gm;
 
 const FILL_IN_CUES =
   /_{3,}|\[\s*blank\s*\]|\b(fill in the blanks?|complete the (sentence|statement|following|code|expression)|the missing (word|words|term|value|number|line))\b/i;
@@ -138,6 +162,9 @@ const EXPLAIN_CUES =
 /** An explanation the user wants for themselves ("so I understand", "what does … mean", "why …"). */
 const EXPLAIN_TO_ME_CUES =
   /\b(explain|so (that )?I (can )?understand|help me understand|what does .{1,40} mean|what is meant by|in simple terms|eli5|why)\b/i;
+/** An explicit "for me to understand" request. */
+const FOR_ME_CUES =
+  /\b(so (that )?I (can )?understand|help me understand|explain (it |this |that )?to me|what does .{1,40} mean|what is meant by|in simple terms|eli5)\b/i;
 /** A question put to the user ("why do you…", "tell me about your…") — words to say, not an explanation. */
 const ADDRESSED_TO_USER = /\b(you|your|yourself)\b/i;
 /** A request for the words themselves ("what should I say", "the exact words") — speech, whatever else the ask contains. */
@@ -188,7 +215,11 @@ export function detectAssessmentShape(
   const q = question.trim();
   const screen = screenText.slice(0, 6000);
   const both = `${q}\n${screen}`;
-  if (COMPARE_CUES.test(q) || hasLabelledPair(both)) return "compare";
+  // Spoken, "compare your last two roles" or "startup versus big company" is an
+  // open question; only the grading form (two labelled candidates, "which … is
+  // better") keeps the comparison shape.
+  const compared = options.spoken ? COMPARE_CUES.test(q.replace(OPEN_COMPARE_WORDS, " ")) : COMPARE_CUES.test(q);
+  if (compared || hasLabelledPair(options.spoken ? q : both)) return "compare";
   if (CHOICE_CUES.test(q) || distinctOptionMarkers(both) >= 2) return "choice";
   if (options.spoken) return null;
   if (FILL_IN_CUES.test(q) || FILL_IN_SCREEN_CUES.test(screen)) return "fill_in";
@@ -239,7 +270,10 @@ export function detectAnswerShape(input: AnswerShapeInput): AnswerShape {
   // A typed request for an explanation in a conversational mode is for me to
   // read, not words to say (MODE-002); a question put to me stays spoken.
   const sayCue = SAY_CUES.test(q);
-  const explainToMe = !spokenTrigger && !sayCue && EXPLAIN_TO_ME_CUES.test(q) && !ADDRESSED_TO_USER.test(q);
+  // In a conversation mode a typed "why…" or "explain…" is usually the
+  // interviewer's question copied in: it is explained to me only when I say so.
+  const forMe = SPOKEN_SCHEMAS.has(schemaId) ? FOR_ME_CUES : EXPLAIN_TO_ME_CUES;
+  const explainToMe = !spokenTrigger && !sayCue && forMe.test(q) && !ADDRESSED_TO_USER.test(q);
   const spoken = spokenTrigger || sayCue || (SPOKEN_SCHEMAS.has(schemaId) && !explainToMe);
   const assessment = detectAssessmentShape(q, screenText, { spoken });
   if (assessment) return assessment;
@@ -342,7 +376,13 @@ interface SchemaInput {
   debugging: boolean;
   spokenTrigger: boolean;
   behavioral: boolean;
+  /** ⌘↵ on a screen whose question is put to me ("Tell me about yourself"). */
+  screenPutToMe: boolean;
 }
+
+/** An interview question about the candidate, as it reads on a prep page or a shared screen. */
+const PUT_TO_ME_ON_SCREEN =
+  /\b(tell me about (yourself|your)|walk me through your|why do you want|why should we hire you|what (is|are|'s) your (biggest|greatest|main) (weakness(es)?|strengths?)|where do you see yourself|describe (your|a time you))\b/i;
 
 function schemaFor(mode: BlueyMode, task: AITask, input: SchemaInput): ResponseSchemaId {
   // Modes with generic schemas get upgraded when the ask is clearly technical.
@@ -352,7 +392,8 @@ function schemaFor(mode: BlueyMode, task: AITask, input: SchemaInput): ResponseS
   // A technical mode asked something non-technical: speech when heard, else a plain answer.
   const technical = mode.responseSchema === "coding" || mode.responseSchema === "system-design";
   if (technical && task !== "coding" && task !== "system_design") {
-    if (!input.spokenTrigger) return "answer";
+    // Heard, or read off the screen and addressed to me: words to say.
+    if (!input.spokenTrigger && !input.screenPutToMe) return "answer";
     return input.behavioral ? "behavioral" : "suggested-response";
   }
   if (task === "coding" && generic) return "coding";
@@ -421,7 +462,9 @@ export function classifyIntent(input: IntentInput): Intent {
   // On ⌘↵ and assist the screen is the subject: with nothing typed, a
   // question heard minutes ago ("Can you see my screen?") must not become the
   // question and decide the task or shape (CTX-001).
-  const screenTrigger = trigger === "shortcut_capture" || trigger === "assist";
+  // Regenerate repeats an ask: the question is found the way that ask found it.
+  const basis = trigger === "regenerate" ? (input.originalTrigger ?? trigger) : trigger;
+  const screenTrigger = basis === "shortcut_capture" || basis === "assist";
   const question =
     screenTrigger && !detectedEvent
       ? (input.instruction?.trim() ?? "")
@@ -431,7 +474,11 @@ export function classifyIntent(input: IntentInput): Intent {
 
   // ── Task ────────────────────────────────────────────────────────────────
   let task: AITask = defaultTaskFor(mode);
-  const codingAsked = CODING_CUES.test(question) || detectedEvent?.type === "coding_problem";
+  // A question I answer aloud in a conversation mode mentions "debug", "refactor"
+  // or "algorithm" as a topic; only an outright request for code is a coding task.
+  const talkedThrough = isSpokenAsk(trigger, detectedEvent) && SPOKEN_SCHEMAS.has(mode.responseSchema);
+  const codingAsked =
+    (talkedThrough ? WRITE_CODE_CUES : CODING_CUES).test(question) || detectedEvent?.type === "coding_problem";
   const problemVisible = PROBLEM_SCREEN_MARKERS.test(screenText) && screenText.length > 80;
   const sourceVisible = SOURCE_SCREEN_MARKERS.test(screenText);
   // Code in an editor is the subject of a solve, fix or write request — not
@@ -442,7 +489,7 @@ export function classifyIntent(input: IntentInput): Intent {
     !(EXPLAIN_CUES.test(question) || SHORT_ANSWER_OPENER.test(question));
   const codingVisible = problemVisible || (sourceVisible && asksToSolve);
   const designCue =
-    SYSTEM_DESIGN_CUES.test(question) || (screenTrigger && SYSTEM_DESIGN_CUES.test(screenText));
+    designCued(question, mode) || (screenTrigger && designCued(screenText, mode));
   // A coding or design mode forces its task only for a technical ask — a cue,
   // or ⌘↵/assist over code. "Tell me about yourself" in a coding interview is
   // answered as speech, not as code (MODE-004).
@@ -470,7 +517,9 @@ export function classifyIntent(input: IntentInput): Intent {
       (ERROR_SCREEN_MARKERS.test(screenText) || DEBUG_CUES.test(question))) ||
       (screenTrigger && question.length === 0 && STACK_TRACE_MARKERS.test(screenText)));
 
-  if (SUMMARIZE_CUES.test(question)) {
+  // "Summarize your experience" put to me in an interview is a question to
+  // answer aloud, not a document to summarize.
+  if (SUMMARIZE_CUES.test(question) && !talkedThrough) {
     task = "summarization";
   } else if (designAsked) {
     task = "system_design";
@@ -512,8 +561,12 @@ export function classifyIntent(input: IntentInput): Intent {
   const reasoning = reasoningFor(task, mode);
   const latency = slowerOf(mode.preferredLatency, minimumLatencyFor(task));
 
-  const behavioral = detectedEvent?.type === "behavioral_question" || BEHAVIORAL_MARKERS.test(question);
-  const modeSchema = schemaFor(mode, task, { debugging, spokenTrigger, behavioral });
+  const readOffScreen = screenTrigger && question.length === 0;
+  const screenBehavioral = readOffScreen && BEHAVIORAL_MARKERS.test(screenText);
+  const screenPutToMe = screenBehavioral || (readOffScreen && PUT_TO_ME_ON_SCREEN.test(screenText));
+  const behavioral =
+    detectedEvent?.type === "behavioral_question" || BEHAVIORAL_MARKERS.test(question) || screenBehavioral;
+  const modeSchema = schemaFor(mode, task, { debugging, spokenTrigger, behavioral, screenPutToMe });
   const answerShape = detectAnswerShape({
     question,
     screenText,
