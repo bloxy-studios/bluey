@@ -260,8 +260,16 @@ fn desired_role(input: &RoutingInput, needs_vision: bool) -> (ModelRole, String)
         }
     }
 
-    // A vision requirement trumps everything else.
-    if needs_vision && role != ModelRole::Vision {
+    // A vision requirement trumps everything else — except at the instant
+    // budgets, where the fast role keeps an image ask: the Vision role is
+    // usually the slowest model, and a ⌘↵ in a live call cannot wait for it.
+    // (The stream runner falls back to the Vision role when the fast model
+    // turns the image down.)
+    let instant = matches!(
+        input.latency,
+        LatencyBudget::UltraFast | LatencyBudget::Fast
+    );
+    if needs_vision && role != ModelRole::Vision && !(instant && role == ModelRole::Fast) {
         role = ModelRole::Vision;
         reason.push_str("; vision required → role vision");
     }
@@ -363,6 +371,36 @@ pub fn failover_eligible(error: &BlueyError) -> bool {
         }
         _ => false,
     }
+}
+
+/// Whether `error` says the *model* was unavailable rather than the provider:
+/// overloaded (5xx) or silent past the first-token deadline. The provider's
+/// lighter model usually still answers.
+pub fn capacity_failure(error: &BlueyError) -> bool {
+    matches!(error.code.as_str(), "network.http_5xx" | "network.timeout")
+}
+
+/// The failed provider's own fast-role model, when it is a different one. An
+/// overloaded default model (`gemini-3.8-flash` answering 503 for minutes) is
+/// swapped for the provider's lighter line before the question moves to
+/// another provider — or, with a single provider, is lost. `None` when the
+/// fast role sits on another provider or already was the model that failed.
+pub fn lighter_model(
+    failed: &ModelSelection,
+    assignments: &ModelRoleAssignments,
+) -> Option<ModelSelection> {
+    let fast = assignments.get(ModelRole::Fast)?;
+    if fast.provider_id != failed.provider_id || fast.model == failed.model {
+        return None;
+    }
+    Some(ModelSelection {
+        model: fast.model.clone(),
+        reason: format!(
+            "failover → provider {} model {} ({} not answering)",
+            failed.provider_id, fast.model, failed.model
+        ),
+        ..failed.clone()
+    })
 }
 
 /// Pick a different provider for a request whose provider failed before any
@@ -791,9 +829,24 @@ mod tests {
     fn vision_requirement_forces_vision_role() {
         let mut i = input(AiTask::Answer);
         i.vision_required = true;
+        i.latency = LatencyBudget::Balanced;
         let s = pick(&i);
         assert_eq!(s.role, ModelRole::Vision);
         assert!(s.reason.contains("vision required"));
+    }
+
+    #[test]
+    fn an_instant_image_ask_stays_on_the_fast_role() {
+        let mut i = input(AiTask::Answer);
+        i.vision_required = true;
+        for latency in [LatencyBudget::UltraFast, LatencyBudget::Fast] {
+            i.latency = latency;
+            assert_eq!(pick(&i).role, ModelRole::Fast);
+        }
+        // Coding at an instant budget routes to the default role: still vision.
+        let mut coding = input(AiTask::Coding);
+        coding.vision_required = true;
+        assert_eq!(pick(&coding).role, ModelRole::Vision);
     }
 
     #[test]
@@ -807,6 +860,68 @@ mod tests {
         ] {
             assert!(provider_supports_vision(kind));
         }
+    }
+
+    fn selection(provider: &str, model: &str) -> ModelSelection {
+        ModelSelection {
+            provider_id: provider.into(),
+            provider_kind: AiProviderKind::GoogleGemini,
+            model: model.into(),
+            role: ModelRole::Default,
+            reason: "default".into(),
+        }
+    }
+
+    #[test]
+    fn an_overloaded_model_falls_back_to_the_providers_fast_model() {
+        let assignments = ModelRoleAssignments {
+            default: Some(assignment("gemini", "gemini-3.8-flash")),
+            fast: Some(assignment("gemini", "gemini-3.5-flash-lite")),
+            ..Default::default()
+        };
+        let next = lighter_model(&selection("gemini", "gemini-3.8-flash"), &assignments)
+            .expect("the fast model");
+        assert_eq!(next.provider_id, "gemini");
+        assert_eq!(next.model, "gemini-3.5-flash-lite");
+        assert_eq!(next.role, ModelRole::Default);
+        assert!(
+            next.reason.contains("gemini-3.8-flash not answering"),
+            "{}",
+            next.reason
+        );
+    }
+
+    #[test]
+    fn no_lighter_model_when_the_fast_one_failed_or_lives_elsewhere() {
+        let same = ModelRoleAssignments {
+            fast: Some(assignment("gemini", "gemini-3.5-flash-lite")),
+            ..Default::default()
+        };
+        assert!(lighter_model(&selection("gemini", "gemini-3.5-flash-lite"), &same).is_none());
+        assert!(lighter_model(&selection("chatgpt", "gpt-6.2-sol"), &same).is_none());
+        assert!(
+            lighter_model(&selection("gemini", "x"), &ModelRoleAssignments::default()).is_none()
+        );
+    }
+
+    #[test]
+    fn only_overload_and_silence_count_as_capacity_failures() {
+        assert!(capacity_failure(&BlueyError::network(
+            "http_5xx",
+            "overloaded"
+        )));
+        assert!(capacity_failure(&BlueyError::network(
+            "timeout",
+            "not answering"
+        )));
+        assert!(!capacity_failure(&BlueyError::network(
+            "http_429",
+            "rate limited"
+        )));
+        assert!(!capacity_failure(&BlueyError::ai(
+            "blocked_safety",
+            "refused"
+        )));
     }
 
     #[test]

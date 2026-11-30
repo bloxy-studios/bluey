@@ -290,6 +290,11 @@ fn bootstrap(app: &mut tauri::App) -> BlueyResult<()> {
 
     let http = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(15))
+        // Questions in a call come minutes apart: with the default 90 s idle
+        // timeout nearly every answer paid a fresh TCP + TLS handshake before
+        // its first byte (docs/LATENCY.md › connection warm-up).
+        .pool_idle_timeout(Duration::from_secs(300))
+        .tcp_keepalive(Duration::from_secs(30))
         .user_agent(concat!("Bluey/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|e| BlueyError::internal(format!("cannot build the HTTP client: {e}")))?;
@@ -304,6 +309,20 @@ fn bootstrap(app: &mut tauri::App) -> BlueyResult<()> {
         dev.clone(),
         modes.clone(),
     ));
+    // Listening started: connect to the answering providers before the first question.
+    {
+        let ai = ai.clone();
+        let mut events = bus.subscribe();
+        tauri::async_runtime::spawn(async move {
+            loop {
+                match events.recv().await {
+                    Ok(BlueyEvent::AudioStarted(_)) => ai.warm(),
+                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
+    }
     let documents = Arc::new(DocumentsManager::new(
         handle.clone(),
         storage.clone(),

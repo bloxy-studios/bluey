@@ -134,6 +134,12 @@ const CODE_COPY: Record<string, { title: string; message: string }> = {
     message:
       "Cloud AI is off and this Mac has no on-device speech model for your language, so Bluey isn't transcribing. Turn Cloud AI on in Settings → Privacy, or pick a language with an on-device model.",
   },
+  // Apple Speech could not start at all (not allowed, or unavailable): listening did not begin.
+  "audio.speech_unavailable": {
+    title: "Speech recognition couldn't start",
+    message:
+      "Bluey can't transcribe without it. Allow Speech Recognition for Bluey in System Settings → Privacy & Security, then start listening again.",
+  },
   // Cloud speech-to-text lost its connection; it reconnects on its own.
   "audio.stt_degraded": {
     title: "Reconnecting transcription",

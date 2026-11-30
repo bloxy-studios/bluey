@@ -154,6 +154,28 @@ interface PreparedEntry {
   at: number;
 }
 
+/** Provider-side failures that a second attempt usually survives. */
+const TRANSIENT_STREAM_ERRORS: ReadonlySet<string> = new Set([
+  "network.http_5xx",
+  "network.stream",
+  "network.timeout",
+]);
+
+/** A stream that had started answering and then failed for a transient reason. */
+function diedMidAnswer(outcome: StreamOutcome): boolean {
+  return (
+    outcome.finishReason === "error" &&
+    outcome.text.length > 0 &&
+    outcome.error !== undefined &&
+    TRANSIENT_STREAM_ERRORS.has(outcome.error.code)
+  );
+}
+
+/** Characters of a reply read before deciding it is prose, not a JSON envelope. */
+const PROSE_PROBE_CHARS = 16;
+/** How long a finished answer waits for its own save before it is shown anyway. */
+const PERSIST_WAIT_MS = 1_500;
+
 class CancelledError extends Error {
   constructor() {
     super("cancelled");
@@ -410,6 +432,7 @@ export function createResponseEngine(deps: EngineDeps = {}): ResponseEngine {
       mode: input.mode,
       detectedEvent: input.detectedEvent,
       trigger: input.trigger,
+      originalTrigger: input.originalTrigger,
       now,
     });
     // prepare() (silent or live) answers a heard question: instant over deep.
@@ -526,9 +549,14 @@ export function createResponseEngine(deps: EngineDeps = {}): ResponseEngine {
               phase(opts, "streaming");
             }
             fenceBuffer.push(delta);
-            const draftContent = attempt.outputSchema
-              ? draftSafeText(extractPartialStringField(accumulated, "content") ?? "")
-              : fenceBuffer.visible();
+            // A model that answers a structured request in plain prose still
+            // streams: without this nothing painted until the reply finished.
+            const opening = accumulated.trimStart();
+            const prose = opening.length >= PROSE_PROBE_CHARS && !opening.startsWith("{") && !opening.startsWith("`");
+            const draftContent =
+              attempt.outputSchema && !prose
+                ? draftSafeText(extractPartialStringField(accumulated, "content") ?? "")
+                : fenceBuffer.visible();
             if (draftContent.length > lastDraftLength) {
               lastDraftLength = draftContent.length;
               opts.callbacks.onDraft?.({ ...baseResponse, content: draftContent });
@@ -549,6 +577,24 @@ export function createResponseEngine(deps: EngineDeps = {}): ResponseEngine {
     };
 
     let outcome: StreamOutcome = await streamOnce(request).done;
+    /** Both attempts died mid-answer; the first one's text is kept as a cut-short answer. */
+    let interrupted = false;
+
+    // The provider dropped the stream mid-answer (Gemini sends a 503 as a frame
+    // when it is overloaded): one quiet retry instead of an error over the text
+    // already on screen. Failures before any text are the backend's to fail over.
+    if (diedMidAnswer(outcome)) {
+      checkAlive(opts);
+      const { trace: _trace, ...untraced } = request;
+      const retry = await streamOnce({ ...untraced, requestId: `${opts.requestId}_s2` }).done;
+      if (retry.finishReason === "cancelled") throw new CancelledError();
+      // The retry failed too: what the first attempt had written is still an
+      // answer — shown as cut short (Regenerate) rather than lost to the error.
+      const firstReadable =
+        retry.finishReason === "error" && parseStructuredOutput(intent.schemaId, outcome.text) !== null;
+      if (firstReadable) interrupted = true;
+      else outcome = retry;
+    }
 
     // The output budget cut the answer short (`finishReason: "length"`): one
     // retry with twice the room. Whatever finishes is then salvaged and
@@ -563,8 +609,15 @@ export function createResponseEngine(deps: EngineDeps = {}): ResponseEngine {
         maxOutputTokens: (request.maxOutputTokens ?? headroom) * 2,
       }).done;
       if (retry.finishReason === "cancelled") throw new CancelledError();
-      // An errored retry keeps the first attempt's text.
-      if (retry.finishReason !== "error" && retry.text.trim().length > 0) outcome = retry;
+      // The better of the two is kept: a finished retry, else whichever attempt
+      // has more readable answer in it — an errored, empty or shorter retry
+      // never replaces a first attempt that could be salvaged.
+      const readable = (attempt: StreamOutcome): number =>
+        parseStructuredOutput(intent.schemaId, attempt.text)?.content.length ?? 0;
+      const retryReadable = retry.finishReason === "error" ? 0 : readable(retry);
+      if (retryReadable > 0 && (retry.finishReason === "stop" || retryReadable >= readable(outcome))) {
+        outcome = retry;
+      }
       truncated = outcome.finishReason === "length";
     }
     const doneMs = perfNow() - anchorTs;
@@ -579,7 +632,8 @@ export function createResponseEngine(deps: EngineDeps = {}): ResponseEngine {
     }
     checkAlive(opts);
     if (outcome.finishReason === "cancelled") throw new CancelledError();
-    if (outcome.finishReason === "error") {
+    if (interrupted) truncated = true;
+    else if (outcome.finishReason === "error") {
       throw (
         outcome.error ?? {
           kind: "ai" as const,
@@ -633,7 +687,12 @@ export function createResponseEngine(deps: EngineDeps = {}): ResponseEngine {
 
     // Persist + events (best-effort; the response is already usable).
     if (!opts.silent) {
-      await persistShown(response, input.session);
+      // Saving must not hold a finished answer back from the screen: a slow or
+      // stuck storage call gets a moment, then the answer goes on without it.
+      await Promise.race([
+        persistShown(response, input.session),
+        new Promise<void>((resolve) => setTimeout(resolve, PERSIST_WAIT_MS)),
+      ]);
       bus.emit("context.updated", { snapshot, reason: "response_generated" });
       emitDevMetrics(metrics, bus, now);
     }

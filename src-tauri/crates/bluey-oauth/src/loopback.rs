@@ -123,6 +123,42 @@ impl LoopbackListener {
             responder: Responder { stream },
         })
     }
+
+    /// Wait for the request that belongs to this flow — the one whose query
+    /// carries `state`. Anything else (a browser probe, another process poking
+    /// the well-known port, a forged callback) is answered with `stray_html`
+    /// and the wait goes on: a single stray hit used to end the sign-in. The
+    /// caller bounds the whole wait with its own timeout.
+    pub async fn accept_for_state(
+        &self,
+        cancel: &CancellationToken,
+        state: &str,
+        stray_html: &str,
+    ) -> Result<Accepted, LoopbackError> {
+        loop {
+            let accepted = self.accept_one(cancel).await?;
+            if accepted
+                .target
+                .as_deref()
+                .is_some_and(|target| target_carries_state(target, state))
+            {
+                return Ok(accepted);
+            }
+            accepted.responder.respond_html(stray_html).await;
+        }
+    }
+}
+
+/// Whether a request target's query has `state=<state>` (exact value).
+fn target_carries_state(target: &str, state: &str) -> bool {
+    let Some((_, query)) = target.split_once('?') else {
+        return false;
+    };
+    let query = query.split('#').next().unwrap_or("");
+    query
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .any(|(name, value)| name == "state" && value == state)
 }
 
 /// One accepted callback connection.
@@ -191,6 +227,52 @@ mod tests {
         assert!(response.contains("Content-Length: 11\r\n"));
         assert!(response.contains("Connection: close\r\n"));
         assert!(response.ends_with("\r\n\r\n<p>done</p>"));
+    }
+
+    #[tokio::test]
+    async fn a_stray_request_does_not_end_the_wait_for_this_flows_callback() {
+        let listener = LoopbackListener::bind(LoopbackPort::Any).await.unwrap();
+        let port = listener.port();
+        let cancel = CancellationToken::new();
+        let stray = connect_and_send(
+            port,
+            b"GET /favicon.ico HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        )
+        .await;
+        let forged = connect_and_send(
+            port,
+            b"GET /callback?code=evil&state=other HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        )
+        .await;
+        let real = connect_and_send(
+            port,
+            b"GET /callback?code=abc&state=xyz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        )
+        .await;
+        let accepted = listener
+            .accept_for_state(&cancel, "xyz", "<p>no</p>")
+            .await
+            .unwrap();
+        assert_eq!(
+            accepted.target.as_deref(),
+            Some("/callback?code=abc&state=xyz")
+        );
+        accepted.responder.respond_html("<p>done</p>").await;
+        assert!(read_all(stray).await.ends_with("<p>no</p>"));
+        assert!(read_all(forged).await.ends_with("<p>no</p>"));
+        assert!(read_all(real).await.ends_with("<p>done</p>"));
+    }
+
+    #[test]
+    fn the_state_must_match_exactly() {
+        assert!(target_carries_state("/callback?code=a&state=xyz", "xyz"));
+        assert!(target_carries_state(
+            "/cb?error=access_denied&state=xyz#frag",
+            "xyz"
+        ));
+        assert!(!target_carries_state("/callback?code=a&state=xyzz", "xyz"));
+        assert!(!target_carries_state("/callback?code=a&nostate=xyz", "xyz"));
+        assert!(!target_carries_state("/callback", "xyz"));
     }
 
     #[tokio::test]

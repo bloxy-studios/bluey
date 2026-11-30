@@ -50,7 +50,7 @@ describe("PromptBuilder.renderSystem", () => {
     expect(system).toContain("Fields: `content` is the answer");
     expect(system).toContain("Length ceiling: concise");
     expect(system).toContain("Tone: direct");
-    expect(system).toContain('matching the "bluey_answer" schema');
+    expect(system).toContain("top-level fields are exactly the schema's");
   });
 
   it("sends the response contract right after the identity, ahead of mode and style", () => {
@@ -228,7 +228,7 @@ describe("PromptBuilder.buildMessages", () => {
     expect(lines[0]).toContain("Task: Answer my question above");
     expect(lines[1]).toContain("Shape: multiple choice");
     expect(builder({ answerShape: "compare" }).renderTask()).toContain("which one is better");
-    expect(builder({ answerShape: "spoken" }).renderTask()).toContain("Natural spoken rhythm");
+    expect(builder({ answerShape: "spoken" }).renderTask()).toContain("actually say it out loud");
   });
 
   it("renders exactly one voice line per request, from the intent (MODE-002)", () => {

@@ -107,6 +107,21 @@ describe("proactive preparation loop", () => {
     expect(useChatStore.getState().generation).toBe(generation);
   });
 
+  it("shows the answer prepared behind my own ask as soon as that ask finishes", async () => {
+    const generation = useChatStore.getState().begin("What is this error?");
+    mock.emit("question.detected", detected("det-wait"));
+    await waitFor(() => expect(useProactiveStore.getState().preparedEventId).toBe("det-wait"));
+    expect(useChatStore.getState().turns).toHaveLength(1);
+
+    useChatStore.getState().complete(generation, { ...useChatStore.getState().prepared!, id: "mine", content: "My answer." });
+    await waitFor(() => expect(useChatStore.getState().turns).toHaveLength(2));
+    const shown = useChatStore.getState().turns[1];
+    expect(shown?.status).toBe("done");
+    expect(shown?.suggestion?.question).toBe("Question det-wait?");
+    expect(useChatStore.getState().prepared).toBeNull();
+    expect(useProactiveStore.getState().preparedEventId).toBeNull();
+  });
+
   it("decides live display from the setting and the thread's phase", () => {
     const live = makeSettings();
     expect(canShowLive(live, null)).toBe(true);
@@ -234,6 +249,41 @@ describe("proactive preparation loop", () => {
     engine.hold = false;
     engine.release();
     await waitFor(() => expect(useChatStore.getState().turns.at(-1)?.status).toBe("done"));
+  });
+
+  it("answers a short prompt that is a whole sentence", async () => {
+    engine.detectEverything = true;
+    mock.emit("transcript.final", makeSegment({ text: "Tell me about yourself." }));
+    await waitFor(() => expect(engine.prepared).toHaveLength(1), { timeout: 3_000 });
+  });
+
+  it("asks again after an answer that failed instead of dropping the repeat", async () => {
+    engine.prepare = vi.fn(async () => null) as typeof engine.prepare;
+    const say = (id: string) =>
+      mock.emit("question.detected", { ...detected(id), text: "Why do you want this job?", speaker: `Voice ${id}` });
+    say("first");
+    await waitFor(() => expect(engine.prepare).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(useProactiveStore.getState().preparingEventId).toBeNull());
+    say("again");
+    await waitFor(() => expect(engine.prepare).toHaveBeenCalledTimes(2));
+  });
+
+  it("answers a follow-up asked inside the cooldown once the cooldown ends", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    try {
+      const say = (id: string, text: string) =>
+        mock.emit("question.detected", { ...detected(id), text, speaker: "Interviewer" });
+      say("q1", "How would you design a rate limiter?");
+      await vi.advanceTimersByTimeAsync(50);
+      expect(engine.prepared).toHaveLength(1);
+      say("q2", "Which store holds the counters?");
+      await vi.advanceTimersByTimeAsync(50);
+      expect(engine.prepared).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(9_000);
+      expect(engine.prepared.map((p) => p.detectedEvent?.id)).toEqual(["q1", "q2"]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("never answers a short fragment heard on its own", async () => {

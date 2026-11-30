@@ -32,7 +32,22 @@ pub async fn sessions_resume(core: State<'_, AppCore>) -> BlueyResult<Session> {
 
 #[tauri::command]
 pub async fn sessions_end(core: State<'_, AppCore>) -> BlueyResult<Session> {
-    core.sessions.end().await
+    // Ending the session ends the listening that feeds it: capture used to run
+    // on, showing transcripts that were no longer stored anywhere.
+    let ending = core.sessions.active();
+    if core.audio.is_running() {
+        if let Err(error) = core.audio.stop().await {
+            tracing::warn!(error = %error, "could not stop listening with the session");
+        }
+    }
+    match (core.sessions.end().await, ending) {
+        (Ok(session), _) => Ok(session),
+        // Stopping the listening already ended the session it had started.
+        (Err(_), Some(session)) if core.sessions.active().is_none() => {
+            core.sessions.get(session.id).await
+        }
+        (Err(error), _) => Err(error),
+    }
 }
 
 #[tauri::command]

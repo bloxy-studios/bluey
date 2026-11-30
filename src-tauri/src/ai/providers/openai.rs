@@ -158,6 +158,7 @@ pub(super) fn spawn_openai_sse(
         let mut finished = false;
         let mut done_marker = false;
         let mut saw_text = false;
+        let mut pending_finish: Option<FinishReason> = None;
         loop {
             let frame = tokio::select! {
                 _ = token.cancelled() => break,
@@ -213,20 +214,31 @@ pub(super) fn spawn_openai_sse(
                 }
                 if let Some(reason) = choice.finish_reason {
                     finished = true;
-                    let item = match proto::classify_finish(&reason) {
-                        proto::Finish::Done(finish) => Ok(StreamItem::Finished(finish)),
-                        proto::Finish::Filtered => Err(BlueyError::ai(
+                    let error = match proto::classify_finish(&reason) {
+                        // Held until the stream ends: with `include_usage` the token
+                        // counts come in one more chunk *after* the finish reason,
+                        // and the consumer stops reading at `Finished`.
+                        proto::Finish::Done(finish) => {
+                            pending_finish = Some(finish);
+                            continue;
+                        }
+                        proto::Finish::Filtered => BlueyError::ai(
                             "blocked_content_filter",
                             "the provider's content filter stopped the answer",
-                        )),
-                        proto::Finish::Failed => Err(BlueyError::network(
+                        ),
+                        proto::Finish::Failed => BlueyError::network(
                             "stream",
                             "the provider stopped generating the answer",
-                        )),
+                        ),
                     };
-                    let _ = tx.send(item).await;
+                    let _ = tx.send(Err(error)).await;
+                    return;
                 }
             }
+        }
+        if let Some(finish) = pending_finish {
+            let _ = tx.send(Ok(StreamItem::Finished(finish))).await;
+            return;
         }
         if !finished && !token.is_cancelled() {
             // Neither a finish reason nor `[DONE]`, and nothing said: the
@@ -252,6 +264,50 @@ mod tests {
     use super::super::test_http::{response, stub_many};
     use super::*;
     use bluey_core::types::{AiMessage, AiRole, AiTask, LatencyBudget, ReasoningLevel};
+
+    #[tokio::test]
+    async fn token_usage_sent_after_the_finish_reason_is_not_lost() {
+        use futures::StreamExt;
+        let body = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":3}}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let (base, _) = stub_many(vec![response(
+            "200 OK",
+            &[("content-type", "text/event-stream")],
+            body,
+        )])
+        .await;
+        let request = ProviderRequest {
+            model: "m".into(),
+            messages: vec![AiMessage::text(AiRole::User, "hello")],
+            max_output_tokens: None,
+            temperature: None,
+            output_schema: None,
+            task: AiTask::Answer,
+            latency: LatencyBudget::Fast,
+            reasoning: ReasoningLevel::None,
+            session_id: None,
+        };
+        let mut stream = OpenAiProvider::new(reqwest::Client::new(), base, "k".into())
+            .stream(&request, CancellationToken::new())
+            .await
+            .expect("stream");
+        let mut seen = Vec::new();
+        while let Some(item) = stream.next().await {
+            seen.push(match item.expect("no error") {
+                StreamItem::Delta(_) => "delta",
+                StreamItem::Usage { input, output } => {
+                    assert_eq!((input, output), (Some(7), Some(3)));
+                    "usage"
+                }
+                StreamItem::Finished(_) => "finished",
+            });
+        }
+        assert_eq!(seen, ["delta", "usage", "finished"]);
+    }
 
     #[tokio::test]
     async fn an_unknown_model_is_a_configuration_error_not_a_temporary_one() {

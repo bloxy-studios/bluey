@@ -184,19 +184,22 @@ fn loopback_flow(
     };
     let completion_cancel = cancel.clone();
     let completion = Box::pin(async move {
-        let accepted =
-            match tokio::time::timeout(FLOW_TIMEOUT, listener.accept_one(&completion_cancel)).await
-            {
-                Ok(Ok(accepted)) => accepted,
-                Ok(Err(LoopbackError::Cancelled)) => return Err(BlueyError::cancelled()),
-                Ok(Err(error)) => {
-                    return Err(BlueyError::network(
-                        "connect",
-                        format!("the sign-in callback failed: {error}"),
-                    ))
-                }
-                Err(_) => return Err(denied("the browser sign-in did not complete in time")),
-            };
+        let accepted = match tokio::time::timeout(
+            FLOW_TIMEOUT,
+            listener.accept_for_state(&completion_cancel, &state, &oauth::loopback_html(false)),
+        )
+        .await
+        {
+            Ok(Ok(accepted)) => accepted,
+            Ok(Err(LoopbackError::Cancelled)) => return Err(BlueyError::cancelled()),
+            Ok(Err(error)) => {
+                return Err(BlueyError::network(
+                    "connect",
+                    format!("the sign-in callback failed: {error}"),
+                ))
+            }
+            Err(_) => return Err(denied("the browser sign-in did not complete in time")),
+        };
         let outcome = accepted
             .target
             .as_deref()

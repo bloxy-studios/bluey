@@ -265,7 +265,7 @@ fn browser_flow(
     let completion = Box::pin(async move {
         let accepted = match tokio::time::timeout(
             BROWSER_FLOW_TIMEOUT,
-            listener.accept_one(&completion_cancel),
+            listener.accept_for_state(&completion_cancel, &state, &oauth::loopback_html(false)),
         )
         .await
         {

@@ -5,13 +5,14 @@
 
 import { useAuthStore } from "@/lib/auth/auth-store";
 import { eventBus } from "@/lib/tauri/event-bus";
-import type { Unlisten } from "@/lib/tauri/transport";
+import { getTransport, type Unlisten } from "@/lib/tauri/transport";
 import { useAccountsStore } from "./accountsStore";
 import { useAppStore } from "./appStore";
 import { useChatStore } from "./chatStore";
 import { useDevStore } from "./devStore";
 import { startErrorSurface } from "./errorSurface";
 import { resetHudUiForTest } from "./hudUiStore";
+import { startListeningWatchdog } from "./listeningWatchdog";
 import { useModesStore } from "./modesStore";
 import { usePanelStore } from "./panelStore";
 import { usePermissionsStore } from "./permissionsStore";
@@ -23,6 +24,14 @@ import { useTranscriptStore } from "./transcriptStore";
 import { useUpdatesStore } from "./updatesStore";
 
 let disposers: Unlisten[] = [];
+
+function isHudWindow(): boolean {
+  try {
+    return getTransport().currentWindowLabel() === "main";
+  } catch {
+    return false;
+  }
+}
 
 export function disposeStores(): void {
   disposers.forEach((dispose) => dispose());
@@ -65,6 +74,8 @@ export async function initStores(): Promise<void> {
     // Cross-cutting loops: proactive preparation (HUD only) and global error toasts.
     startProactiveLoop(),
     startErrorSurface(),
+    // "Listening but hearing nothing" is said once, in the HUD.
+    ...(isHudWindow() ? [startListeningWatchdog()] : []),
   ];
 
   await Promise.all([

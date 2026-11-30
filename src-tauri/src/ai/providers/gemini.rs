@@ -37,6 +37,11 @@ use super::{
 
 const HINT: &str = "Gemini";
 pub(super) const MAX_ATTEMPTS: u32 = 3;
+/// A streamed answer runs against a first-token deadline: a slow 503 can take
+/// seconds to come back, and three of them used the whole deadline — the
+/// question then ended as a generic timeout instead of failing over on the
+/// real error. One retry, then the orchestrator decides.
+const STREAM_MAX_ATTEMPTS: u32 = 2;
 const BACKOFF_BASE: Duration = Duration::from_millis(600);
 pub(super) const BACKOFF_CAP: Duration = Duration::from_secs(8);
 /// Safety cap on `GET /models` paging.
@@ -114,6 +119,15 @@ impl GeminiProvider {
         build: impl Fn() -> reqwest::RequestBuilder,
         token: Option<&CancellationToken>,
     ) -> BlueyResult<reqwest::Response> {
+        self.send_with_attempts(build, token, MAX_ATTEMPTS).await
+    }
+
+    async fn send_with_attempts(
+        &self,
+        build: impl Fn() -> reqwest::RequestBuilder,
+        token: Option<&CancellationToken>,
+        max_attempts: u32,
+    ) -> BlueyResult<reqwest::Response> {
         let mut attempt = 0u32;
         loop {
             attempt += 1;
@@ -144,7 +158,7 @@ impl GeminiProvider {
             // A daily quota cannot clear within a retry, and a server delay longer
             // than the cap would only be honoured by waiting — the caller can
             // decide that with the `retryAfterMs` detail instead.
-            if attempt >= MAX_ATTEMPTS
+            if attempt >= max_attempts
                 || !proto::is_retryable_status(status)
                 || daily_quota
                 || server_delay.map(|d| d > BACKOFF_CAP).unwrap_or(false)
@@ -366,9 +380,10 @@ impl AiProvider for GeminiProvider {
         });
         let url = proto::generate_url(&self.base_url, &request.model, true);
         let response = self
-            .send_with_retry(
+            .send_with_attempts(
                 || self.post(&url, &body).header("accept", "text/event-stream"),
                 Some(&token),
+                STREAM_MAX_ATTEMPTS,
             )
             .await?;
         Ok(spawn_gemini_sse(response, token, SseMode::Direct))
@@ -518,6 +533,7 @@ pub(super) fn spawn_gemini_sse(
         let mut events = response.bytes_stream().eventsource();
         let mut finish = FinishReason::Stop;
         let mut finished_sent = false;
+        let mut sent_text = false;
         loop {
             let frame = tokio::select! {
                 _ = token.cancelled() => break,
@@ -595,8 +611,11 @@ pub(super) fn spawn_gemini_sse(
                 let _ = tx.send(Err(proto::blocked_error(reason))).await;
                 return;
             }
-            if !chunk.text.is_empty() && tx.send(Ok(StreamItem::Delta(chunk.text))).await.is_err() {
-                return;
+            if !chunk.text.is_empty() {
+                sent_text = true;
+                if tx.send(Ok(StreamItem::Delta(chunk.text))).await.is_err() {
+                    return;
+                }
             }
             if let Some(usage) = chunk.usage {
                 let _ = tx
@@ -608,7 +627,17 @@ pub(super) fn spawn_gemini_sse(
             }
             if let Some(reason) = chunk.finish.as_deref() {
                 if proto::is_error_finish(reason) {
-                    let _ = tx.send(Err(proto::blocked_error(reason))).await;
+                    if sent_text {
+                        // The model stopped itself after answering (RECITATION, OTHER…):
+                        // what it wrote is kept and marked cut short, not thrown
+                        // away for an error over text already on screen.
+                        tracing::info!(reason, "gemini ended an answer early");
+                        let _ = tx
+                            .send(Ok(StreamItem::Finished(FinishReason::Length)))
+                            .await;
+                    } else {
+                        let _ = tx.send(Err(proto::blocked_error(reason))).await;
+                    }
                     return;
                 }
                 finish = proto::map_finish_reason(reason);

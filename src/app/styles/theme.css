@@ -297,6 +297,7 @@ input.hud-input:focus-visible {
   font-size: 15px;
   line-height: 1.55;
   color: var(--color-fg);
+  overflow-wrap: break-word;
 }
 .response-body p {
   margin: 0 0 0.7em;
@@ -377,7 +378,9 @@ input.hud-input:focus-visible {
   background: var(--color-bg-tile);
   border-radius: 5px;
   padding: 1.5px 6px;
-  white-space: nowrap;
+  /* A long path or identifier wraps instead of widening the whole thread. */
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 .response-body strong {
   font-weight: 600;

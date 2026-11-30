@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import { Spinner } from "@/components/ui/Spinner";
 import { createId } from "@/lib/utils/id";
 import { useDocumentTheme, type DocumentTheme } from "./useDocumentTheme";
+import { withoutLinks } from "./svg-links";
 
 export interface MermaidDiagramProps {
   source: string;
@@ -25,6 +26,9 @@ export function MermaidDiagram({ source }: MermaidDiagramProps) {
         if (initializedTheme !== theme) {
           mermaid.initialize({
             startOnLoad: false,
+            // The diagram source is model output, which a hostile screen or page can
+            // steer: pinned explicitly rather than left to the library's default.
+            securityLevel: "strict",
             theme: theme === "light" ? "default" : "dark",
             darkMode: theme === "dark",
             fontFamily: "-apple-system, 'SF Pro Text', Inter, system-ui, sans-serif",
@@ -32,7 +36,7 @@ export function MermaidDiagram({ source }: MermaidDiagramProps) {
           initializedTheme = theme;
         }
         const { svg: rendered } = await mermaid.render(idRef.current, source);
-        if (alive) setSvg(rendered);
+        if (alive) setSvg(withoutLinks(rendered));
       } catch (error) {
         console.warn("[mermaid] render failed", error);
         if (alive) setFailed(true);

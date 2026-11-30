@@ -137,6 +137,7 @@ export function useAsk() {
     const handle = getEngine().ask(
       {
         trigger: request.trigger,
+        ...(request.originalTrigger ? { originalTrigger: request.originalTrigger } : {}),
         instruction: request.instruction,
         captureScreen: request.captureScreen ?? false,
         screenAllowed: useHudUiStore.getState().screenEnabled,
@@ -229,9 +230,12 @@ export function useAsk() {
     (turnId?: string) => {
       const turn = findTurn(turnId);
       if (!turn) return;
+      const original = requestOf(turn);
       ask({
-        ...requestOf(turn),
+        ...original,
         trigger: "regenerate",
+        // A turn that was itself regenerated keeps pointing at the first ask.
+        originalTrigger: original.originalTrigger ?? original.trigger,
         ...(turn.suggestion ? { suggestion: turn.suggestion } : {}),
       });
     },

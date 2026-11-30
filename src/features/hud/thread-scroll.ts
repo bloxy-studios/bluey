@@ -8,15 +8,17 @@ export interface ScrollView {
 }
 
 /**
- * Where following a streaming turn should scroll (UX-027): the bottom, but
- * never past the newest turn's first line — a long answer's opening ("say
- * this") stays in view and the ↓ button takes over. A reader already below
- * that line keeps following the bottom.
+ * Where following a streaming answer scrolls: the bottom, so the newest text is
+ * always on screen — hands are off the mouse during a call. Scrolling up stops
+ * the follow; the ↓ button or a new turn resumes it.
  */
-export function followScrollTop(view: ScrollView, turnTop: number): number {
-  const bottom = Math.max(0, view.scrollHeight - view.clientHeight);
-  const pin = Math.max(0, turnTop - TURN_TOP_MARGIN_PX);
-  return view.scrollTop > pin ? bottom : Math.min(bottom, pin);
+export function followScrollTop(view: ScrollView): number {
+  return Math.max(0, view.scrollHeight - view.clientHeight);
+}
+
+/** Where revealing a turn scrolls: its first line at the top, or the bottom when the thread is shorter. */
+export function revealScrollTop(view: ScrollView, turnTop: number): number {
+  return Math.min(followScrollTop(view), Math.max(0, turnTop - TURN_TOP_MARGIN_PX));
 }
 
 /** The element's top in the scroll container's content coordinates. */

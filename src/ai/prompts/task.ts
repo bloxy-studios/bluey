@@ -44,7 +44,8 @@ const SHAPE_LINES: Record<AnswerShape, string> = {
     "Shape: short answer. One to three sentences, answer first; for a prediction, the best estimate and what it hinges on.",
   explain:
     "Shape: explanation. First sentence: the direct answer. Then the reasons or steps that make it usable, in order — no recap at the end.",
-  spoken: "Shape: spoken. Natural spoken rhythm. No headings, no bullets, no stage directions.",
+  spoken:
+    "Shape: spoken. The way I would actually say it out loud: short sentences, contractions, plain everyday words, one thought at a time. No headings, no bullets, no markdown, no stage directions — nothing that sounds read from a page. Numbers the way I would say them (\"about forty percent\"), no symbols or abbreviations.",
   written: "Shape: written. The text itself, ready to paste as-is — no framing around it.",
   code: "Shape: code. The working solution is the deliverable; keep the prose to the approach, complexity and edge cases the mode asks for.",
   debug:
@@ -61,7 +62,7 @@ const SHAPE_LINES: Record<AnswerShape, string> = {
  */
 const VOICE_LINES: Record<AnswerVoice, string> = {
   "speak-as-user":
-    "Voice: my words to say aloud — first person, as I would speak them. Never about me in the third person, never advice about what to say.",
+    'Voice: my words to say aloud — first person ("I…", "my…"), as if the thought is mine and I am saying it for the first time. Never about me in the third person, never "you could say…", never advice about what to say.',
   "write-as-user":
     'Voice: my words to submit or send — first person ("My pick is B…", "I would…"). Never about me in the third person unless the text itself calls for it.',
   "explain-to-user":
@@ -72,7 +73,15 @@ export function voiceLine(voice: AnswerVoice): string {
   return VOICE_LINES[voice];
 }
 
-export function taskLineFor(trigger: AskTrigger): string {
+/**
+ * ⌘↵ in a conversation I answer aloud: the screen shows a question put to me,
+ * and "the single most useful fact or fix about the screen" is not an answer to it.
+ */
+const SPOKEN_CAPTURE_TASK =
+  "Task: Answer the question on the screen as me — the reply itself, first person, ready to say aloud. Do not describe the screen.";
+
+export function taskLineFor(trigger: AskTrigger, voice?: AnswerVoice): string {
+  if (trigger === "shortcut_capture" && voice === "speak-as-user") return SPOKEN_CAPTURE_TASK;
   return TASK_LINES[trigger];
 }
 

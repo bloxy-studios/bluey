@@ -102,7 +102,11 @@ visionRequired, preferredRole)` over the user's role assignments
   it. A provider that has produced no token after 12 s (ultra-fast), 15 s (fast), 45 s
   (balanced) or 150 s (deep) — however many of its own retries are pending — counts as down
   the same way, and a stream that goes quiet for 45 s after it started ends with
-  `network.timeout`. Once text has streamed, a failure stands.
+  `network.timeout`. An overloaded or silent model (`network.http_5xx`, `network.timeout`) is
+  first retried once on the same provider's fast-role model (`router::lighter_model`) — with a
+  single provider that is the only answer left. Once text has streamed, Rust lets a failure
+  stand; the engine then retries a transient mid-answer failure once (`<id>_s2`: Gemini sends a
+  503 as a stream frame when overloaded) and keeps the draft on screen meanwhile.
 - **Provider presets** (`bluey_core::presets`): one table of reserved provider ids
   (`gemini`, `azure-foundry`, `anthropic`, `openai`), display names and the recommended model
   per role. `ai_apply_provider_presets { providerId, overwrite }` points roles at a provider's

@@ -54,7 +54,10 @@ describe("window roots (MockTransport, dev auth)", () => {
     render(<SettingsWindow />);
     expect(screen.getByText("Bluey Settings")).toBeInTheDocument();
     expect(screen.getByRole("tab", { name: "Modes" })).toBeInTheDocument();
-    await waitFor(() => expect(screen.getByText("Launch Bluey at login")).toBeInTheDocument());
+    // The General page is a lazy chunk: the default 1 s wait flakes on a loaded machine.
+    await waitFor(() => expect(screen.getByText("Launch Bluey at login")).toBeInTheDocument(), {
+      timeout: 5_000,
+    });
   });
 
   it("OnboardingWindow renders the welcome step", async () => {

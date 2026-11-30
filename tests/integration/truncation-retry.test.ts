@@ -140,4 +140,37 @@ describe("truncated output", () => {
     expect(result).toBeNull();
     expect(errors.map((error) => error.code)).toEqual(["ai.unreadable_output"]);
   });
+
+  it("keeps the first attempt when the retry comes back with less", async () => {
+    const { result, errors } = await ask([
+      { text: CUT, finish: "length" },
+      { text: CUT_BEFORE_CONTENT, finish: "length" },
+    ]);
+    expect(errors).toEqual([]);
+    expect(result?.content).toBe("B — the composite index cov");
+    expect(result?.truncated).toBe(true);
+  });
+
+  it("streams a plain-prose reply to a structured request as it arrives", async () => {
+    const drafts: string[] = [];
+    fake.setAIScript((request, emit) => {
+      emit({ type: "delta", requestId: request.requestId, text: "B is the one to add, because " });
+      emit({ type: "delta", requestId: request.requestId, text: "it covers the predicate." });
+      emit({ type: "completed", requestId: request.requestId, finishReason: "stop", totalMs: 10 });
+    });
+    const engine = createResponseEngine({ now: () => new Date("2026-09-12T10:00:00.000Z") });
+    const result = await engine.ask(
+      {
+        trigger: "typed",
+        instruction: "Which index should I add?",
+        captureScreen: false,
+        snapshot: makeSnapshot(),
+        mode: makeMode(),
+        settings: makeSettings(),
+      },
+      { onDraft: (draft) => drafts.push(draft.content) },
+    ).done;
+    expect(drafts.some((draft) => draft.startsWith("B is the one to add"))).toBe(true);
+    expect(result?.content).toBe("B is the one to add, because it covers the predicate.");
+  });
 });

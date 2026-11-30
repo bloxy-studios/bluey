@@ -553,6 +553,11 @@ impl Worker {
             Reopened::Closed => return,
             Reopened::Fatal(error) | Reopened::GaveUp(error) => return self.fail(error).await,
         };
+        // Audio that arrived while the first socket was opening (seconds of it:
+        // the opening words of the call) was buffered — send it, not drop it.
+        if let Err(error) = self.replay_to(&mut conn, &replay).await {
+            tracing::debug!(error = %error, "could not send the audio buffered during connect");
+        }
         // Server-caused reconnects since the last transcript event.
         let mut reconnects = 0u32;
         loop {

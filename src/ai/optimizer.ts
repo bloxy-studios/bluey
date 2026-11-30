@@ -18,11 +18,19 @@
 
 import type { AnswerShape, BlueyMode, BlueyResponse, CodeBlock, ResponseStyle } from "@/lib/types";
 
-const FILLER_OPENERS = [
+/**
+ * Openers a person also says: stripped from answers written for me to read,
+ * kept in words I say or send ("Absolutely, I'd start with…" is how people talk).
+ */
+const CONVERSATIONAL_OPENERS = [
   /^certainly[!,.]\s*/i,
   /^sure(?: thing)?[!,.]\s*/i,
   /^of course[!,.]\s*/i,
   /^absolutely[!,.]\s*/i,
+];
+
+/** Assistant talk: never part of an answer, whatever its shape. */
+const FILLER_OPENERS = [
   /^great question[!,.]?\s*/i,
   /^good question[!,.]?\s*/i,
   /^happy to help[!,.]?\s*/i,
@@ -149,10 +157,12 @@ function recapitalize(text: string): string {
  */
 export function stripFillerOpeners(text: string, shape?: AnswerShape): string {
   let result = text.trimStart();
+  const wordsToSay = shape === "spoken" || shape === "written";
+  const fillers = wordsToSay ? FILLER_OPENERS : [...CONVERSATIONAL_OPENERS, ...FILLER_OPENERS];
   let changed = true;
   while (changed) {
     changed = false;
-    for (const pattern of FILLER_OPENERS) {
+    for (const pattern of fillers) {
       const next = result.replace(pattern, "");
       if (next !== result) {
         result = next.trimStart();
@@ -293,6 +303,9 @@ export function optimizeResponse(response: BlueyResponse, opts: OptimizeOptions)
     .join("\n\n");
   // Collapse >2 consecutive blank lines.
   content = content.replace(/\n{3,}/g, "\n\n").trim();
+
+  // Cleaning must never leave nothing: an answer that was only an opener ("Sure!") stays.
+  if (content.length === 0) content = response.content.trim();
 
   const optimized: BlueyResponse = { ...response, content };
 

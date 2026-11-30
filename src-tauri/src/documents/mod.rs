@@ -31,6 +31,33 @@ pub struct DocumentsManager {
     settings: Arc<SettingsManager>,
     ai: Arc<AiManager>,
     bus: Arc<EventBus>,
+    /// Paths the native picker returned in this run: the only files
+    /// `documents_add` may read. Without it the command read any path the
+    /// WebView named and `documents_get_text` handed the content back.
+    picked: PickedPaths,
+}
+
+/// The files the user chose in the open dialog (bounded; oldest forgotten first).
+#[derive(Default)]
+struct PickedPaths(parking_lot::Mutex<std::collections::VecDeque<String>>);
+
+impl PickedPaths {
+    const MAX: usize = 256;
+
+    fn remember(&self, path: &str) {
+        let mut paths = self.0.lock();
+        if paths.iter().any(|known| known == path) {
+            return;
+        }
+        if paths.len() == Self::MAX {
+            paths.pop_front();
+        }
+        paths.push_back(path.to_string());
+    }
+
+    fn allows(&self, path: &str) -> bool {
+        self.0.lock().iter().any(|known| known == path)
+    }
 }
 
 impl DocumentsManager {
@@ -47,6 +74,7 @@ impl DocumentsManager {
             settings,
             ai,
             bus,
+            picked: PickedPaths::default(),
         }
     }
 
@@ -54,6 +82,11 @@ impl DocumentsManager {
     /// when mode-scoped and embed it when the embedding role is usable.
     pub async fn add(&self, input: AddDocumentInput) -> BlueyResult<BlueyDocument> {
         if let Some(path) = input.path.as_deref() {
+            if !self.picked.allows(path) {
+                return Err(BlueyError::invalid_params(
+                    "choose the file with the file picker first",
+                ));
+            }
             validate_path(Path::new(path))?;
         }
         let stored_input = input.clone();
@@ -308,12 +341,16 @@ impl DocumentsManager {
         })
         .await
         .map_err(|e| BlueyError::internal(format!("file dialog task failed: {e}")))?;
-        Ok(picked
+        let paths: Vec<String> = picked
             .unwrap_or_default()
             .into_iter()
             .filter_map(|file| file.into_path().ok())
             .map(|path: PathBuf| path.to_string_lossy().into_owned())
-            .collect())
+            .collect();
+        for path in &paths {
+            self.picked.remember(path);
+        }
+        Ok(paths)
     }
 
     /// Whether embeddings are enabled in settings (used by setup checks / UI).
@@ -362,6 +399,23 @@ fn read_scoped(path: &Path) -> BlueyResult<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_picked_paths_may_be_read() {
+        let picked = PickedPaths::default();
+        assert!(!picked.allows("/Users/me/.ssh/id_ed25519"));
+        picked.remember("/Users/me/resume.pdf");
+        picked.remember("/Users/me/resume.pdf");
+        assert!(picked.allows("/Users/me/resume.pdf"));
+        assert!(!picked.allows("/Users/me/resume.pdf/../.ssh/id_ed25519"));
+        for i in 0..PickedPaths::MAX {
+            picked.remember(&format!("/tmp/{i}.txt"));
+        }
+        assert!(
+            !picked.allows("/Users/me/resume.pdf"),
+            "bounded: the oldest is forgotten"
+        );
+    }
 
     #[test]
     fn validate_path_rejects_relative_missing_and_directories() {

@@ -17,7 +17,7 @@ planned work say so.
 | §3 accessibility raced (80 ms) | planned | the snapshot awaits AX (1 s helper timeout) |
 | §4 image pipeline | planned | the display by default, 1600 px long edge (`max_image_dimension`), JPEG q 0.8, no `mediaResolution` hint |
 | §5 retrieval in parallel | planned | retrieval starts after the snapshot returns (`src/ai/engine.ts`) |
-| §6 connection warm-up | planned | no `AiManager::warm`; no keep-alive tuning on the shared client |
+| §6 connection warm-up | partly built | the shared client keeps idle connections for 5 min with TCP keep-alive (`app/mod.rs`), so questions minutes apart reuse the TLS session; no `AiManager::warm` yet |
 | §7 stable prompt prefix | planned | the checklist below has not been applied to `SECTION_ORDER` |
 | §8 warm frame and prefetch | planned | every ⌘↵ captures a fresh frame |
 | streaming render | built | streamed drafts are coalesced to one store write per animation frame (`src/stores/chatStore.ts`) |
