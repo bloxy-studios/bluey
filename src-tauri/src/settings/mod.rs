@@ -233,7 +233,41 @@ fn validate(settings: &Settings) -> BlueyResult<()> {
             "screen.observationIntervalMs must be between 1000 and 60000",
         ));
     }
+    for provider in &settings.ai.providers {
+        if !base_url_allowed(&provider.base_url) {
+            return Err(bluey_core::BlueyError::invalid_params(
+                "a provider base URL must use https:// (http:// only for this Mac or the local network)",
+            ));
+        }
+    }
     Ok(())
+}
+
+/// The API key travels to this URL on every request: it must be `https://`,
+/// or plain `http://` only to this Mac or a private network address (a local
+/// model server). Empty means the provider's official endpoint.
+fn base_url_allowed(base_url: &str) -> bool {
+    let url = base_url.trim().to_ascii_lowercase();
+    if url.is_empty() || url.starts_with("https://") {
+        return true;
+    }
+    let Some(rest) = url.strip_prefix("http://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = authority.rsplit('@').next().unwrap_or("");
+    let host = if let Some(v6) = host.strip_prefix('[') {
+        v6.split(']').next().unwrap_or("")
+    } else {
+        host.split(':').next().unwrap_or("")
+    };
+    if host == "localhost" || host.ends_with(".local") || host == "::1" {
+        return true;
+    }
+    match host.parse::<std::net::Ipv4Addr>() {
+        Ok(ip) => ip.is_loopback() || ip.is_private(),
+        Err(_) => false,
+    }
 }
 
 /// Screen sampling interval bounds (UX-031).
@@ -244,6 +278,34 @@ mod tests {
     use bluey_core::types::{AiProviderConfig, AiProviderKind};
 
     use super::*;
+
+    #[test]
+    fn a_provider_base_url_must_be_https_unless_it_is_local() {
+        for ok in [
+            "",
+            "https://api.example.com/v1",
+            "HTTPS://API.EXAMPLE.COM",
+            "http://localhost:11434/v1",
+            "http://127.0.0.1:8080",
+            "http://[::1]:8080/v1",
+            "http://192.168.1.20:1234",
+            "http://10.0.0.5",
+            "http://studio.local:11434",
+        ] {
+            assert!(base_url_allowed(ok), "{ok}");
+        }
+        for bad in [
+            "http://api.example.com/v1",
+            "http://8.8.8.8",
+            "http://localhost.evil.com",
+            "http://user@evil.com@localhost.evil.com",
+            "ftp://example.com",
+            "file:///etc/passwd",
+            "example.com",
+        ] {
+            assert!(!base_url_allowed(bad), "{bad}");
+        }
+    }
     use crate::secrets::backend::fake::{CountingFake, Op};
 
     fn provider(id: &str) -> AiProviderConfig {
