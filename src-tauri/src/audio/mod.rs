@@ -122,7 +122,42 @@ struct ActiveStt {
     health: stt_health::SttHealth,
     sink: transcription::EventSink,
     pump: tauri::async_runtime::JoinHandle<()>,
+    stats: RunStats,
+    /// Speech sent per source since its last transcript (ms).
+    unanswered_ms: HashMap<AudioSource, u64>,
 }
+
+/// Speech sent with no transcript back before a connected session counts as
+/// mute: it answers pings, so nothing else ever notices (the provider's own
+/// watchdog takes any frame as health). The session is then replaced; a second
+/// mute one moves listening to on-device Apple Speech.
+const MUTE_AFTER_SPEECH_MS: u64 = 25_000;
+
+/// Whether `unanswered_ms` of speech without a transcript means a mute session.
+fn session_is_mute(unanswered_ms: u64) -> bool {
+    unanswered_ms >= MUTE_AFTER_SPEECH_MS
+}
+
+/// What one listening run sent to the cloud and got back. Logged when the run
+/// ends: a session that stored no transcript then says whether no audio came
+/// in, none of it was speech, or the provider answered nothing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct RunStats {
+    chunks: u64,
+    speech_chunks: u64,
+    interims: u64,
+    finals: u64,
+}
+
+impl RunStats {
+    /// Speech went out and nothing came back: the run was deaf, not quiet.
+    fn unanswered_speech(&self) -> bool {
+        self.speech_chunks >= UNANSWERED_SPEECH_CHUNKS && self.interims == 0 && self.finals == 0
+    }
+}
+
+/// Speech chunks (≈100 ms each) without any transcript before a run counts as deaf.
+const UNANSWERED_SPEECH_CHUNKS: u64 = 100;
 
 /// Chunk timing per source, used to stamp cloud transcripts.
 #[derive(Debug, Clone, Copy, Default)]
@@ -461,6 +496,8 @@ impl AudioManager {
                     health: stt_health::SttHealth::default(),
                     sink: tx,
                     pump,
+                    stats: RunStats::default(),
+                    unanswered_ms: HashMap::new(),
                 });
             }
         }
@@ -718,10 +755,34 @@ impl AudioManager {
         let (provider, options, sink) = {
             let mut guard = self.stt.lock().await;
             let Some(stt) = guard.as_mut() else { return };
+            stt.stats.chunks += 1;
+            if chunk.is_speech {
+                stt.stats.speech_chunks += 1;
+            }
             if stt.opening.contains(&source)
                 || !stt.health.may_forward(source, std::time::Instant::now())
             {
                 return;
+            }
+            if chunk.is_speech {
+                let spoken = chunk.end_ms.saturating_sub(chunk.start_ms);
+                let unanswered = stt.unanswered_ms.entry(source).or_default();
+                *unanswered = unanswered.saturating_add(spoken);
+                if session_is_mute(*unanswered) && stt.sessions.contains_key(&source) {
+                    stt.unanswered_ms.remove(&source);
+                    if let Some(mute) = stt.sessions.remove(&source) {
+                        tauri::async_runtime::spawn(async move { mute.close().await });
+                    }
+                    self.on_stt_failed(
+                        stt,
+                        source,
+                        BlueyError::audio(
+                            "stt_mute",
+                            "live transcription is connected but returns no transcript",
+                        ),
+                    );
+                    return;
+                }
             }
             if let Some(session) = stt.sessions.get(&source) {
                 if let Err(error) = session.push_audio(chunk).await {
@@ -773,6 +834,7 @@ impl AudioManager {
     async fn on_stt_event(self: &Arc<Self>, event: TranscriptionEvent) {
         match event {
             TranscriptionEvent::Interim { source, text } => {
+                self.count_transcript(source, false).await;
                 self.stt_healthy(source).await;
                 self.on_cloud_text(source, text, None, false).await
             }
@@ -781,6 +843,7 @@ impl AudioManager {
                 text,
                 language,
             } => {
+                self.count_transcript(source, true).await;
                 self.stt_healthy(source).await;
                 self.on_cloud_text(source, text, language, true).await
             }
@@ -845,6 +908,17 @@ impl AudioManager {
         self.bus.publish(BlueyEvent::AudioError(error));
     }
 
+    async fn count_transcript(&self, source: AudioSource, is_final: bool) {
+        if let Some(stt) = self.stt.lock().await.as_mut() {
+            stt.unanswered_ms.remove(&source);
+            if is_final {
+                stt.stats.finals += 1;
+            } else {
+                stt.stats.interims += 1;
+            }
+        }
+    }
+
     /// Transcripts flow for `source` again: clear the outage notice once no
     /// source is degraded.
     async fn stt_healthy(&self, source: AudioSource) {
@@ -895,6 +969,22 @@ impl AudioManager {
     async fn close_stt(&self) {
         let active = self.stt.lock().await.take();
         if let Some(stt) = active {
+            let stats = stt.stats;
+            if stats.unanswered_speech() {
+                tracing::warn!(
+                    chunks = stats.chunks,
+                    speech_chunks = stats.speech_chunks,
+                    "cloud transcription heard speech but returned no transcript"
+                );
+            } else {
+                tracing::info!(
+                    chunks = stats.chunks,
+                    speech_chunks = stats.speech_chunks,
+                    interims = stats.interims,
+                    finals = stats.finals,
+                    "cloud transcription run ended"
+                );
+            }
             // Close every source in parallel (each may drain for a few seconds).
             futures::future::join_all(stt.sessions.into_values().map(|session| async move {
                 session.close().await;
@@ -1408,6 +1498,33 @@ fn context_scope(active_session: Option<String>, running: bool, run_id: u64) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_session_is_mute_after_enough_unanswered_speech() {
+        assert!(!session_is_mute(0));
+        assert!(!session_is_mute(MUTE_AFTER_SPEECH_MS - 1));
+        assert!(session_is_mute(MUTE_AFTER_SPEECH_MS));
+    }
+
+    #[test]
+    fn a_run_is_deaf_only_when_speech_went_unanswered() {
+        let quiet = RunStats {
+            chunks: 3_000,
+            ..RunStats::default()
+        };
+        assert!(!quiet.unanswered_speech(), "silence is not a failure");
+        let deaf = RunStats {
+            chunks: 3_000,
+            speech_chunks: UNANSWERED_SPEECH_CHUNKS,
+            ..RunStats::default()
+        };
+        assert!(deaf.unanswered_speech());
+        let heard = RunStats {
+            interims: 1,
+            ..deaf
+        };
+        assert!(!heard.unanswered_speech());
+    }
     use bluey_core::types::VadSensitivity;
 
     #[test]

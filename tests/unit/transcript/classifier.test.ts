@@ -191,3 +191,44 @@ describe("isOpenFragment (LIVE-010)", () => {
     expect(isOpenFragment("   ")).toBe(false);
   });
 });
+
+describe("interview prompts phrased as invitations", () => {
+  it.each([
+    "I'd love to hear about your experience with React",
+    "I'd like to know more about your last role",
+    "Let's start with your background",
+    "Let's talk about a project you led",
+    "Share an example of a conflict you resolved",
+    "I'm curious how you approach code reviews",
+  ])("treats %j as a question to answer", (text) => {
+    expect(isQuestionText(text).question).toBe(true);
+  });
+
+  it.each(["Okay great, thanks for that.", "So we're a team of about twelve engineers.", "Let's start."])(
+    "leaves %j alone",
+    (text) => {
+      expect(isQuestionText(text).question).toBe(false);
+    },
+  );
+});
+
+describe("a question inside a non-answerable label", () => {
+  const interviewMode = makeMode({ id: "interview", responseSchema: "suggested-response", group: "Looking for work" });
+  const meetingMode = makeMode({ id: "meeting", responseSchema: "meeting" });
+  const ask = (text: string, mode = interviewMode) =>
+    classifySegment({ segment: makeSegment({ source: "system", text }), recent: [], mode, now: NOW, idGen });
+
+  it.each([
+    "Moving on, what's your biggest weakness?",
+    "One more thing, how do you handle tight deadlines?",
+    "Before we wrap, do you have any questions for me?",
+  ])("answers %j in an interview", (text) => {
+    const event = ask(text);
+    expect(event?.requiresResponse).toBe(true);
+    expect(["question", "follow_up"]).toContain(event?.type);
+  });
+
+  it("keeps the meeting label outside conversational modes", () => {
+    expect(ask("Moving on, what's next on the agenda?", meetingMode)?.type).toBe("topic_change");
+  });
+});

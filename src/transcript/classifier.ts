@@ -36,7 +36,13 @@ const INTERROGATIVE_LEAD = new RegExp(
   String.raw`^${LEAD_FILLERS}(what|how|why|when|where|who|which|can|could|would|will|should|do|does|did|is|are|have you|has|tell me|walk me|talk me|describe|explain)\b`,
   "i",
 );
-const RISING_PATTERNS = /\b(tell me about|walk me through|talk me through|how would you|what would you|can you (explain|describe|tell)|give me an example)\b/i;
+/**
+ * Prompts that expect an answer without being phrased as a question. Speech-to-text
+ * rarely adds the "?", and interviewers invite as often as they ask ("I'd love to
+ * hear about…", "Let's start with your background", "Share an example of…").
+ */
+const RISING_PATTERNS =
+  /\b(tell me about|walk me through|talk me through|how would you|what would you|can you (explain|describe|tell)|give (me|us) an example|share (an example|a time|a story|your)|i(?:'d| would) (love|like) to (hear|know|learn)|i(?:'m| am) curious (how|what|why|about)|let'?s (start with|talk about|begin with|dig into) \w+ \w+)\b/i;
 
 export const BEHAVIORAL_MARKERS =
   /\b(tell me about a time|describe a (time|situation)|give (me |us )?an example of (a time|when)|walk me through a (time|situation)|a time (when|where) you|have you ever (had|faced|dealt))\b/i;
@@ -227,8 +233,14 @@ export function classifySegment(args: ClassifySegmentArgs): DetectedEvent | null
   const pick = (list: Candidate[]): Candidate | null =>
     list.reduce<Candidate | null>((acc, c) => (!acc || c.confidence > acc.confidence ? c : acc), null);
   const specific = pick(candidates.filter((c) => c.type !== "question"));
-  const best =
+  const chosen =
     specific && specific.confidence >= CLASSIFIER_MIN_CONFIDENCE ? specific : pick(candidates);
+  // In a conversation I answer, a label that needs no answer (topic change, action
+  // item, important statement, decision) must not swallow the question it sits in:
+  // "Moving on, what's your biggest weakness" is a question first.
+  const asked = candidates.find((c) => c.type === "question" && c.confidence >= CLASSIFIER_MIN_CONFIDENCE);
+  const best =
+    chosen && asked && !RESPONSE_WORTHY.has(chosen.type) && conversationalMode(mode) ? asked : chosen;
   if (!best || best.confidence < CLASSIFIER_MIN_CONFIDENCE) return null;
 
   const { speaker } = labelSpeaker(segment, mode);

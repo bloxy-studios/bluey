@@ -173,6 +173,16 @@ public final class AudioSession {
                         self.transcribers[source] = transcriber
                     }
                 }
+                // Transcription was asked for and no recognizer could start (Speech
+                // Recognition not allowed, or unavailable): the run used to report
+                // success and "listen" without ever producing a word.
+                if self.transcribers.isEmpty && !sources.isEmpty {
+                    self.teardown()
+                    completion(.failure(.audio(
+                        "speech_unavailable",
+                        "speech recognition could not start — allow Speech Recognition for Bluey in System Settings › Privacy & Security")))
+                    return
+                }
             }
 
             self.state = .running
@@ -292,12 +302,16 @@ public final class AudioSession {
         emitError(error)
         system = nil
         systemActive = false
-        guard micActive else {
+        let userStopped = error.code == SystemAudioCapture.userStoppedCode
+        // With system audio as the only source ("System audio only") the run
+        // used to end here for good; it is retried like any other loss, and
+        // only a Stop the user clicked ends a run that has nothing else to hear.
+        guard micActive || !userStopped else {
             stopLockedEmitting(reason: "error")
             return
         }
         emitSourceStatus()
-        if error.code != SystemAudioCapture.userStoppedCode {
+        if !userStopped {
             scheduleSystemRetry(attempt: 0)
         }
     }
@@ -339,6 +353,15 @@ public final class AudioSession {
             // once and leave system audio off (the microphone carries on).
             if error.kind == .permission {
                 emitError(error)
+                // Nothing left to capture: the run ends instead of "listening" to nothing.
+                if !micActive { stopLockedEmitting(reason: "error") }
+                return
+            }
+            // Without a microphone the quick retries are all there is: a stream
+            // that will not come back ends the run rather than idling silently.
+            if !micActive && attempt + 1 >= Self.systemRetryDelays.count {
+                emitError(error)
+                stopLockedEmitting(reason: "error")
                 return
             }
             scheduleSystemRetry(attempt: attempt + 1)

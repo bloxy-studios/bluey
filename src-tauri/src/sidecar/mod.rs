@@ -188,13 +188,25 @@ impl HelperClient {
                     }
                     CommandEvent::Stderr(line) => {
                         let line = String::from_utf8_lossy(&line);
-                        tracing::debug!(target: "bluey_helper", "{}", line.trim_end());
+                        // The helper's stderr is where it says why capture or speech
+                        // stopped (and where a crash prints): at the default log level a
+                        // silent session otherwise leaves no trace.
+                        let line = line.trim_end();
+                        let lower = line.to_ascii_lowercase();
+                        if ["error", "fatal", "failed", "stopped", "denied"]
+                            .iter()
+                            .any(|word| lower.contains(word))
+                        {
+                            tracing::warn!(target: "bluey_helper", "{line}");
+                        } else {
+                            tracing::debug!(target: "bluey_helper", "{line}");
+                        }
                     }
                     CommandEvent::Error(error) => {
                         tracing::warn!(%error, "helper process error");
                     }
                     CommandEvent::Terminated(payload) => {
-                        tracing::warn!(code = ?payload.code, "helper exited");
+                        tracing::warn!(code = ?payload.code, signal = ?payload.signal, "helper exited");
                         this.on_terminated(generation, started).await;
                         break;
                     }

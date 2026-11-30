@@ -236,6 +236,15 @@ impl Worker {
             Reopened::Closed => return,
             Reopened::Fatal(error) | Reopened::GaveUp(error) => return self.fail(error).await,
         };
+        // Audio that arrived while the first socket was opening: send it, not drop it.
+        for chunk in replay.pending() {
+            if send(&mut socket, realtime::append_audio(&chunk.base64))
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
         let mut watchdog = Watchdog::default();
         // Reconnects since the last transcript event (a healthy session resets it).
         let mut reconnects = 0u32;

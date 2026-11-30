@@ -128,6 +128,8 @@ export function canShowLive(settings: Settings | null, phase: EnginePhase | null
 
 /** A detection older than this is not worth answering any more (queue staleness). */
 export const QUESTION_STALE_MS = 20_000;
+/** How long an answer prepared behind my own ask may wait to be shown by itself. */
+export const WAITING_SHOW_MS = 45_000;
 /** Near-identical questions within this window surface once. */
 export const SURFACE_DEDUPE_WINDOW_MS = 90_000;
 /** After a suggestion, the same speaker's next generic question waits this long. */
@@ -237,8 +239,18 @@ export function shouldSurface(event: DetectedEvent, ctx: SurfaceContext): Surfac
 
 /** The live suggestion streaming into the thread right now, if any. */
 let liveHandle: CancelHandle | null = null;
-/** Live suggestions the user dismissed since listening started (feeds the gate). */
-let dismissals = 0;
+/**
+ * When live suggestions were dismissed (feeds the gate). Each one counts for a few
+ * minutes only: two Esc presses early in a call used to mute every plainly phrased
+ * question ("what's your biggest weakness") for the rest of it.
+ */
+let dismissalTimes: number[] = [];
+export const DISMISSAL_MEMORY_MS = 3 * 60_000;
+
+function recentDismissals(now: number): number {
+  dismissalTimes = dismissalTimes.filter((at) => now - at <= DISMISSAL_MEMORY_MS);
+  return dismissalTimes.length;
+}
 
 /**
  * End the live suggestion (Esc, Stop, a manual ask, a prepared answer shown over it):
@@ -249,7 +261,7 @@ export async function cancelLiveSuggestion(options: { dismissed?: boolean } = {}
   liveHandle = null;
   if (!handle) return;
   // Esc / Stop on a suggestion is a signal it was not wanted: the gate gets stricter.
-  if (options.dismissed) dismissals += 1;
+  if (options.dismissed) dismissalTimes = [...dismissalTimes, Date.now()];
   try {
     await handle.cancel();
   } catch (error) {
@@ -342,6 +354,37 @@ export function startProactiveLoop(): Unlisten {
     }
   };
 
+  /** A heard question answered silently behind my own ask (live display), waiting for the thread. */
+  let waitingToShow: { event: DetectedEvent; at: number } | null = null;
+
+  const showWaiting = (): void => {
+    const waiting = waitingToShow;
+    if (!waiting) return;
+    const settings = useSettingsStore.getState().settings;
+    // Still busy, or nothing would be seen: keep waiting.
+    if (!canShowLive(settings, useChatStore.getState().phase) || !hudVisible()) return;
+    waitingToShow = null;
+    // The conversation has moved on: the ⌘⇧↵ hint stays, nothing is pushed into the thread.
+    if (Date.now() - waiting.at > WAITING_SHOW_MS) return;
+    const { event } = waiting;
+    const announced = useChatStore.getState().prepared;
+    const response =
+      getEngine().takePrepared(event.id) ?? (announced && announced.prompt === event.text ? announced : null);
+    if (!response) return;
+    useChatStore.getState().showResponse(response, {
+      promptLabel: event.text,
+      suggestion: { question: event.text, ...(event.speaker ? { speaker: event.speaker } : {}) },
+      request: { trigger: "detected_event", detectedEvent: event, promptLabel: event.text },
+    });
+    useChatStore.getState().setPrepared(null);
+    useProactiveStore.getState().consumePrepared();
+    useTranscriptStore.getState().consumeQuestion(event.id);
+    // On screen now, so it belongs to the session like any answer (DATA-007).
+    void getEngine()
+      .commitShown(response, useSessionStore.getState().active)
+      .catch((error: unknown) => console.warn("[proactive] saving the shown answer failed", error));
+  };
+
   const prepareFor = async (event: DetectedEvent): Promise<void> => {
     busy = true;
     // What opened a suggestion feeds dedupe and the cooldown (LIVE-009).
@@ -352,6 +395,7 @@ export function startProactiveLoop(): Unlisten {
     useProactiveStore.getState().setPreparing(event.id);
     inflight = { event, streaming: false };
     let generation: number | null = null;
+    let answered = false;
     try {
       const settings = useSettingsStore.getState().settings;
       const mode = activeMode();
@@ -407,7 +451,16 @@ export function startProactiveLoop(): Unlisten {
         },
         callbacks,
       );
-      if (response && !live) useProactiveStore.getState().setPrepared(event.id);
+      answered = response !== null;
+      if (response && !live) {
+        useProactiveStore.getState().setPrepared(event.id);
+        // Live display was only held off by an answer of my own on screen: this
+        // one is shown as soon as that finishes, not left behind a shortcut.
+        if (settings.ai.suggestionDisplay === "live") {
+          waitingToShow = { event, at: Date.now() };
+          showWaiting();
+        }
+      }
       if (generation !== null && response === null) {
         // Nothing came back and no callback settled the turn (e.g. an unavailable engine).
         const current = useChatStore.getState();
@@ -427,6 +480,9 @@ export function startProactiveLoop(): Unlisten {
         current.fail(generation, toBlueyError(error, "ai"));
       }
     } finally {
+      // No answer came of it (failed, stopped): asked again, it is a new question,
+      // not a repeat to drop.
+      if (!answered) surfaced = surfaced.filter((entry) => entry.text !== event.text);
       busy = false;
       liveHandle = null;
       inflight = null;
@@ -460,10 +516,15 @@ export function startProactiveLoop(): Unlisten {
     if (inflight?.event.id === eventId) void cancelLiveSuggestion();
   };
 
-  const onDetected = (event: DetectedEvent): void => {
+  /** A follow-up heard inside the cooldown, waiting for it to end (the newest one wins). */
+  let cooling: ReturnType<typeof setTimeout> | null = null;
+
+  const onDetected = (event: DetectedEvent, afterCooldown = false): void => {
     if (!isHudWindow() || !proactiveEnabled() || !event.requiresResponse) return;
-    if (seen.has(event.id)) return;
-    remember(event.id);
+    if (!afterCooldown) {
+      if (seen.has(event.id)) return;
+      remember(event.id);
+    }
     if (released && overlaps(event.segmentIds, released.ids)) released = { ...released, eventId: event.id };
     // A short fragment heard alone ("So tell me about") is listed, never answered (LIVE-010).
     if (event.segmentIds.length > 0 && event.segmentIds.every((id) => mutedSegmentIds.has(id))) return;
@@ -473,10 +534,23 @@ export function startProactiveLoop(): Unlisten {
     surfaced = surfaced.filter((entry) => now - entry.at <= SURFACE_DEDUPE_WINDOW_MS);
     const replaces = correction && overlaps(event.segmentIds, correction.segmentIds) ? correction : null;
     if (replaces) correction = null;
-    const verdict = shouldSurface(event, { mode, now, surfaced, dismissals });
+    const verdict = shouldSurface(event, { mode, now, surfaced, dismissals: recentDismissals(now) });
     // The rest of a question split by a pause corrects the fragment: the fragment's own
     // suggestion must not hold it off as a repeat or through the speaker cooldown.
     const corrects = replaces !== null && (verdict === "cooldown" || verdict === "duplicate");
+    if (verdict === "cooldown" && !corrects && !afterCooldown) {
+      // With one audio source every voice is the same "speaker": a real follow-up
+      // asked seconds after the last suggestion used to be dropped for good. It
+      // waits out the cooldown instead (and is judged again: stale, repeated…).
+      const last = surfaced.at(-1);
+      const wait = last ? Math.max(0, SURFACE_COOLDOWN_MS - (now - last.at)) : 0;
+      if (cooling) clearTimeout(cooling);
+      cooling = setTimeout(() => {
+        cooling = null;
+        onDetected(event, true);
+      }, wait + 20);
+      return;
+    }
     if (verdict !== "surface" && !corrects) return;
     if (replaces?.fragmentEventId) withdraw(replaces.fragmentEventId);
     if (useSettingsStore.getState().settings?.ai.suggestionDisplay === "live" && !hudVisible()) {
@@ -508,7 +582,9 @@ export function startProactiveLoop(): Unlisten {
       correction = null;
       queued = null;
       deferred = null;
-      dismissals = 0;
+      if (cooling) clearTimeout(cooling);
+      cooling = null;
+      dismissalTimes = [];
     }
     // Answers prepared for the previous mode were written for it: drop them (MODE-012).
     if (before && now && before.modeId !== now.modeId) {
@@ -551,7 +627,11 @@ export function startProactiveLoop(): Unlisten {
     held = null;
     // Another voice speaking ends the turn: only a fragment cut by a pause is continued.
     released = afterPause ? { segment, ids, at: Date.now() } : null;
-    if (segment.text.trim().split(/\s+/).length <= MUTED_FRAGMENT_MAX_WORDS) mutedSegmentIds = new Set(ids);
+    // Only a fragment that trails off is muted: "Tell me about yourself." is short,
+    // but it is a whole prompt and must be answered.
+    const text = segment.text.trim();
+    const trailsOff = !/[.!?…]$/.test(text);
+    if (trailsOff && text.split(/\s+/).length <= MUTED_FRAGMENT_MAX_WORDS) mutedSegmentIds = new Set(ids);
     void classifyFinal(segment, ids);
   };
 
@@ -603,15 +683,23 @@ export function startProactiveLoop(): Unlisten {
     void classifyFinal(merged, ids);
   };
 
+  // The thread freed up (my answer finished, failed or was stopped): show what waited.
+  const offChat = useChatStore.subscribe((state, previous) => {
+    if (state.phase !== previous.phase) showWaiting();
+  });
   const offFinal = eventBus.on("transcript.final", onFinal);
-  const offDetected = eventBus.on("question.detected", onDetected);
+  const offDetected = eventBus.on("question.detected", (event) => onDetected(event));
   return () => {
     offFinal();
+    offChat();
+    waitingToShow = null;
     offDetected();
     offPanel();
     offApp();
     if (held) clearTimeout(held.timer);
     held = null;
+    if (cooling) clearTimeout(cooling);
+    cooling = null;
     queued = null;
     deferred = null;
   };
@@ -620,6 +708,6 @@ export function startProactiveLoop(): Unlisten {
 /** Test helper. */
 export function resetProactiveForTest(): void {
   liveHandle = null;
-  dismissals = 0;
+  dismissalTimes = [];
   useProactiveStore.setState({ preparedEventId: null, preparingEventId: null, liveEventId: null });
 }
