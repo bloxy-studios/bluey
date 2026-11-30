@@ -271,3 +271,108 @@ describe("spoken answers only ever come from content (AI-012)", () => {
     }
   });
 });
+
+describe("a readable answer survives a malformed optional field", () => {
+  const SPOKEN = "I once worked with a stakeholder who pushed back on our timeline.";
+
+  it("keeps the answer and reads sections sent as a title → text object", () => {
+    const raw = JSON.stringify({
+      content: SPOKEN,
+      sections: { "Why it works": "It shows empathy.", "Key point": "Listen first." },
+    });
+    const parsed = parseStructuredOutput("suggested-response", raw);
+    expect(parsed?.content).toBe(SPOKEN);
+    expect(parsed?.sections).toEqual([
+      { title: "Why it works", content: "It shows empathy." },
+      { title: "Key point", content: "Listen first." },
+    ]);
+  });
+
+  it("keeps the answer and reads sections sent as 'Title: text' strings", () => {
+    const raw = JSON.stringify({
+      content: SPOKEN,
+      sections: ["Why it works: Uses the STAR method.", "A line without a title"],
+    });
+    const parsed = parseStructuredOutput("suggested-response", raw);
+    expect(parsed?.content).toBe(SPOKEN);
+    expect(parsed?.sections).toEqual([
+      { title: "Why it works", content: "Uses the STAR method." },
+      { title: "", content: "A line without a title" },
+    ]);
+  });
+
+  it.each([
+    ["sections as a string", { sections: "none" }],
+    ["confidence as a word", { confidence: "high" }],
+    ["a numeric title", { title: 42 }],
+    ["citations as an object", { citations: { a: 1 } }],
+    ["a non-string diagram", { diagram: ["x"] }],
+    ["a non-string responseType", { responseType: 7 }],
+  ])("keeps the answer with %s", (_label, extra) => {
+    const parsed = parseStructuredOutput("suggested-response", JSON.stringify({ content: SPOKEN, ...extra }));
+    expect(parsed?.content).toBe(SPOKEN);
+    expect(parsed?.responseType).toBe("suggestion");
+  });
+
+  it("reads a numeric string confidence", () => {
+    const parsed = parseStructuredOutput("answer", JSON.stringify({ content: "Canberra.", confidence: "0.9" }));
+    expect(parsed?.confidence).toBe(0.9);
+  });
+
+  it("still yields nothing when content itself is not text", () => {
+    expect(parseStructuredOutput("suggested-response", JSON.stringify({ content: 42 }))).toBeNull();
+  });
+});
+
+describe("an envelope wrapped under one key", () => {
+  it("unwraps a reply nested under the schema's name", () => {
+    const raw = JSON.stringify({
+      bluey_suggested_response: {
+        content: "I'd start by listening.",
+        sections: [{ title: "Key point", content: "Listen first." }],
+      },
+    });
+    const parsed = parseStructuredOutput("suggested-response", raw);
+    expect(parsed?.content).toBe("I'd start by listening.");
+    expect(parsed?.sections).toEqual([{ title: "Key point", content: "Listen first." }]);
+  });
+
+  it("does not unwrap an object that is not an envelope", () => {
+    expect(parseStructuredOutput("answer", JSON.stringify({ result: { value: 3 } }))?.content).toBe(
+      '{"result":{"value":3}}',
+    );
+  });
+});
+
+describe("answers a model put somewhere unusual", () => {
+  const SAID = "I'd start by listening to what they need.";
+
+  it.each([
+    ["an alias key", { answer: SAID }],
+    ["another alias", { response: SAID, sections: [] }],
+    ["content as a list of paragraphs", { content: ["I'd start by listening", "to what they need."] }],
+    ["content as an object with text", { content: { text: SAID } }],
+  ])("reads %s", (_label, body) => {
+    const parsed = parseStructuredOutput("suggested-response", JSON.stringify(body));
+    expect(parsed?.content.replace(/\s+/g, " ")).toBe(SAID);
+  });
+
+  it("reads an envelope wrapped in a one-element array", () => {
+    expect(parseStructuredOutput("answer", JSON.stringify([{ content: "Canberra." }]))?.content).toBe("Canberra.");
+  });
+
+  it("finds the envelope after prose that itself contains a brace", () => {
+    const raw = 'Here you go {as asked}: {"content": "Canberra."}';
+    expect(parseStructuredOutput("answer", raw)?.content).toBe("Canberra.");
+  });
+
+  it("keeps the whole answer when a quote inside it was not escaped", () => {
+    const raw = '{"responseType":"answer","content":"I told them "no" twice, then explained why.","confidence":0.9}';
+    expect(parseStructuredOutput("answer", raw)?.content).toBe('I told them "no" twice, then explained why.');
+  });
+
+  it("keeps an answer whose content is itself JSON data", () => {
+    const parsed = parseStructuredOutput("answer", JSON.stringify({ content: '{"title": "Config", "port": 8080}' }));
+    expect(parsed?.content).toContain('"port": 8080');
+  });
+});

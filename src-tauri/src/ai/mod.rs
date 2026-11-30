@@ -5,7 +5,7 @@
 
 pub mod providers;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -95,6 +95,10 @@ pub struct AiManager {
     dev: Arc<DevState>,
     modes: Arc<crate::modes::ModeManager>,
     active: parking_lot::Mutex<HashMap<String, ActiveRequest>>,
+    /// Models that just went unanswered (overloaded or silent), and when.
+    resting: parking_lot::Mutex<RestingModels>,
+    /// Fast-role models that turned an image down: image asks skip them.
+    blind: parking_lot::Mutex<HashSet<(String, String)>>,
     /// `list_models` results per (provider, role) — the Settings → AI tab asks
     /// once per role row, which would otherwise be seven catalogue fetches.
     model_cache: parking_lot::Mutex<ModelCache>,
@@ -138,6 +142,8 @@ impl AiManager {
             dev,
             modes,
             active: parking_lot::Mutex::new(HashMap::new()),
+            resting: parking_lot::Mutex::new(RestingModels::default()),
+            blind: parking_lot::Mutex::new(HashSet::new()),
             model_cache: parking_lot::Mutex::new(HashMap::new()),
             accounts: OnceLock::new(),
             traces: parking_lot::Mutex::new(Vec::new()),
@@ -321,6 +327,44 @@ impl AiManager {
             &self.providers(),
         )
         .map_err(|error| self.name_account_state(error))
+    }
+
+    /// Open the connection to the providers that answer questions, before the
+    /// first question: a fresh TCP + TLS handshake to Google's API costs
+    /// 0.3–0.4 s, paid otherwise by the first answer of a call. API-key
+    /// providers only — a subscription account sees nothing but requests shaped
+    /// like its official client (ADR 0009). Best-effort; never fails anything.
+    pub fn warm(self: &Arc<Self>) {
+        let settings = self.settings.get();
+        if ensure_cloud_ai(&settings).is_err() {
+            return;
+        }
+        let providers = self.providers();
+        let mut urls: Vec<String> = [ModelRole::Default, ModelRole::Fast]
+            .into_iter()
+            .filter_map(|role| settings.ai.models.get(role))
+            .filter_map(|assignment| providers.iter().find(|p| p.id == assignment.provider_id))
+            .filter_map(|provider| warm_url(provider.kind, &provider.base_url))
+            .collect();
+        urls.sort();
+        urls.dedup();
+        for url in urls {
+            let http = self.http.clone();
+            tauri::async_runtime::spawn(async move {
+                let warmed = http.head(&url).timeout(Duration::from_secs(5)).send().await;
+                tracing::debug!(%url, ok = warmed.is_ok(), "provider connection warmed");
+            });
+        }
+    }
+
+    /// The Vision-role model for an image ask that was routed to the fast role
+    /// (instant budgets) and turned down there.
+    fn vision_selection(&self, request: &AiRequest) -> Option<ModelSelection> {
+        let mut patient = request.clone();
+        patient.latency_budget = LatencyBudget::Balanced;
+        self.select(&patient)
+            .ok()
+            .filter(|selection| selection.role == ModelRole::Vision)
     }
 
     /// Another provider for a request whose providers in `failed` broke before
@@ -627,6 +671,33 @@ impl AiManager {
         };
 
         let mut selection = selection;
+        let mut tried_lighter = false;
+        // This model went unanswered a moment ago: the question goes straight to
+        // the provider's fast model instead of waiting out the same deadline again.
+        let resting = self.resting.lock().is_resting(
+            &selection.provider_id,
+            &selection.model,
+            Instant::now(),
+        );
+        if resting {
+            let assignments = self.settings.get().ai.models;
+            if let Some(next) = router::lighter_model(&selection, &assignments) {
+                tried_lighter = true;
+                selection = next;
+            }
+        }
+        // An image ask kept on the fast role: not when that model is known to
+        // turn images down.
+        let mut fast_vision = request.vision_required && selection.role == ModelRole::Fast;
+        if fast_vision {
+            let key = (selection.provider_id.clone(), selection.model.clone());
+            if self.blind.lock().contains(&key) {
+                if let Some(next) = self.vision_selection(&request) {
+                    selection = next;
+                    fast_vision = false;
+                }
+            }
+        }
         self.announce_selection(&request_id, &selection, &channel);
 
         // A provider that fails before its first token (plan limit, overload,
@@ -647,6 +718,51 @@ impl AiManager {
                 || !router::failover_eligible(error)
             {
                 break outcome;
+            }
+            // The fast model turned the image down: the Vision role answers, and
+            // the fast model is not offered an image again.
+            if fast_vision && error.code == "ai.invalid_request" {
+                fast_vision = false;
+                self.blind
+                    .lock()
+                    .insert((selection.provider_id.clone(), selection.model.clone()));
+                if let Some(next) = self.vision_selection(&request) {
+                    tracing::warn!(
+                        request_id = %request_id,
+                        from = %selection.model,
+                        to = %next.model,
+                        "the fast model rejected the image — using the vision model"
+                    );
+                    selection = next;
+                    self.announce_selection(&request_id, &selection, &channel);
+                    continue;
+                }
+            }
+            // An overloaded or silent model: the provider's own fast model first
+            // (once) — with a single provider it is the only answer left.
+            if !tried_lighter && router::capacity_failure(error) {
+                let assignments = self.settings.get().ai.models;
+                if let Some(next) = router::lighter_model(&selection, &assignments) {
+                    // Spent only when used: the provider failed over to may still
+                    // have a lighter model of its own.
+                    tried_lighter = true;
+                    self.resting.lock().rest(
+                        &selection.provider_id,
+                        &selection.model,
+                        Instant::now(),
+                    );
+                    tracing::warn!(
+                        request_id = %request_id,
+                        provider = %selection.provider_id,
+                        from = %selection.model,
+                        to = %next.model,
+                        code = %error.code,
+                        "model not answering — retrying on the provider's fast model"
+                    );
+                    selection = next;
+                    self.announce_selection(&request_id, &selection, &channel);
+                    continue;
+                }
             }
             failed_providers.push(selection.provider_id.clone());
             // Move the failed account first, so the stand-in (and the next
@@ -865,7 +981,14 @@ impl AiManager {
         // Until the first token: the first-token deadline; afterwards a quiet
         // spell of STREAM_IDLE_LIMIT ends the stream (adapters without an idle
         // timer of their own would otherwise wait forever).
-        let mut deadline = first_deadline;
+        // The provider answered the request: it is alive, and a thinking model
+        // is now working silently. The first text gets a fresh allowance from
+        // here rather than what the connection and upload left of the first one
+        // (never more than twice the limit in all).
+        let mut deadline = first_deadline.max(
+            (tokio::time::Instant::now() + first_token_limit)
+                .min(first_deadline + first_token_limit),
+        );
         loop {
             let item = tokio::select! {
                 _ = token.cancelled() => return StreamOutcome::Cancelled { ttft_ms },
@@ -1361,6 +1484,58 @@ enum StreamOutcome {
 /// How long a provider may take to produce the first token of an answer
 /// before the request counts it as down (and fails over): generous enough for
 /// a deep-thinking model, short enough that a live question is never held.
+/// How long a model that went unanswered is skipped for its provider's fast model.
+const MODEL_REST: Duration = Duration::from_secs(3 * 60);
+
+/// Models (provider id, model id) that failed with a capacity error, and when.
+/// A live call asks a question every minute or so: without this each one
+/// waited the whole first-token deadline on the same overloaded model first.
+#[derive(Default)]
+struct RestingModels(HashMap<(String, String), Instant>);
+
+impl RestingModels {
+    fn rest(&mut self, provider: &str, model: &str, now: Instant) {
+        self.0
+            .insert((provider.to_string(), model.to_string()), now);
+    }
+
+    /// Whether the model is still resting; an expired entry is forgotten, so
+    /// the model gets its next chance.
+    fn is_resting(&mut self, provider: &str, model: &str, now: Instant) -> bool {
+        let key = (provider.to_string(), model.to_string());
+        match self.0.get(&key) {
+            Some(since) if now.saturating_duration_since(*since) < MODEL_REST => true,
+            Some(_) => {
+                self.0.remove(&key);
+                false
+            }
+            None => false,
+        }
+    }
+}
+
+/// The origin to pre-connect for an API-key provider: its configured base URL,
+/// else the official endpoint. `None` for subscription accounts and the mock.
+fn warm_url(kind: AiProviderKind, base_url: &str) -> Option<String> {
+    let official = match kind {
+        AiProviderKind::GoogleGemini => bluey_protocols::gemini::API_BASE,
+        AiProviderKind::Anthropic => "https://api.anthropic.com",
+        AiProviderKind::AzureFoundry | AiProviderKind::OpenaiCompatible => "",
+        AiProviderKind::ChatgptCodex
+        | AiProviderKind::ClaudeSubscription
+        | AiProviderKind::AntigravityGoogle
+        | AiProviderKind::Mock => return None,
+    };
+    let base = if base_url.trim().is_empty() {
+        official
+    } else {
+        base_url.trim()
+    };
+    let rest = base.strip_prefix("https://")?;
+    let host = rest.split('/').next().filter(|host| !host.is_empty())?;
+    Some(format!("https://{host}/"))
+}
+
 fn first_token_deadline(latency: LatencyBudget) -> Duration {
     match latency {
         LatencyBudget::UltraFast => Duration::from_secs(12),
@@ -1515,6 +1690,54 @@ fn enum_tag<T: serde::Serialize>(value: &T) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unanswered_model_rests_for_a_few_minutes_then_gets_another_chance() {
+        let mut resting = RestingModels::default();
+        let start = Instant::now();
+        assert!(!resting.is_resting("gemini", "gemini-3.8-flash", start));
+        resting.rest("gemini", "gemini-3.8-flash", start);
+        assert!(resting.is_resting(
+            "gemini",
+            "gemini-3.8-flash",
+            start + Duration::from_secs(60)
+        ));
+        assert!(!resting.is_resting("gemini", "gemini-3.5-flash-lite", start));
+        assert!(!resting.is_resting("chatgpt", "gemini-3.8-flash", start));
+        assert!(!resting.is_resting("gemini", "gemini-3.8-flash", start + MODEL_REST));
+        assert!(!resting.is_resting(
+            "gemini",
+            "gemini-3.8-flash",
+            start + Duration::from_secs(60)
+        ));
+    }
+
+    #[test]
+    fn only_api_key_providers_are_warmed_and_only_their_origin() {
+        assert_eq!(
+            warm_url(AiProviderKind::GoogleGemini, "").as_deref(),
+            Some("https://generativelanguage.googleapis.com/")
+        );
+        assert_eq!(
+            warm_url(
+                AiProviderKind::OpenaiCompatible,
+                "https://llm.example.com/v1"
+            )
+            .as_deref(),
+            Some("https://llm.example.com/")
+        );
+        assert_eq!(warm_url(AiProviderKind::OpenaiCompatible, ""), None);
+        assert_eq!(
+            warm_url(
+                AiProviderKind::OpenaiCompatible,
+                "http://localhost:11434/v1"
+            ),
+            None
+        );
+        assert_eq!(warm_url(AiProviderKind::ChatgptCodex, ""), None);
+        assert_eq!(warm_url(AiProviderKind::AntigravityGoogle, ""), None);
+    }
+
     use bluey_core::types::{LatencyBudget, ReasoningLevel};
 
     fn request(session: Option<&str>, scope: Option<&str>, generation: u64) -> AiRequest {

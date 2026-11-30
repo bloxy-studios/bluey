@@ -164,18 +164,23 @@ export function outputSchemaFor(schemaId: ResponseSchemaId): JsonSchemaSpec {
  */
 const undefinedIfNull = <T>(value: T | null | undefined): T | undefined => value ?? undefined;
 
+/** A wrong type in an optional field reads as absent: it never costs the answer. */
+const optionalString = z.string().nullish().catch(undefined).transform(undefinedIfNull);
+
 const tolerantSection = z.object({
   title: z
     .string()
     .nullish()
+    .catch(undefined)
     .transform((v) => v ?? ""),
   content: z
     .string()
     .nullish()
+    .catch(undefined)
     .transform((v) => v ?? ""),
-  kind: sectionKind.nullish().transform(undefinedIfNull),
-  language: z.string().nullish().transform(undefinedIfNull),
-  collapsed: z.boolean().nullish().transform(undefinedIfNull),
+  kind: sectionKind.nullish().catch(undefined).transform(undefinedIfNull),
+  language: optionalString,
+  collapsed: z.boolean().nullish().catch(undefined).transform(undefinedIfNull),
 });
 
 const tolerantCodeBlock = z.object({
@@ -199,15 +204,21 @@ const RESPONSE_TYPES: readonly ResponseType[] = [
   "research",
 ];
 
+/**
+ * Only `content` decides whether there is an answer. Every other field is
+ * optional decoration: a provider that does not enforce the schema (the Google
+ * AI subscription) sends `sections` as an object or a list of strings, a
+ * confidence as a word… — read what can be read, drop the rest, keep the answer.
+ */
 const tolerantOutput = z.object({
-  responseType: z.string().nullish().transform(undefinedIfNull),
-  title: z.string().nullish().transform(undefinedIfNull),
-  content: z.string().nullish().transform(undefinedIfNull),
-  sections: z.array(z.unknown()).nullish().transform(undefinedIfNull),
+  responseType: optionalString,
+  title: optionalString,
+  content: optionalString,
+  sections: z.unknown().optional(),
   code: z.unknown().optional(),
-  diagram: z.string().nullish().transform(undefinedIfNull),
-  confidence: z.number().nullish().transform(undefinedIfNull),
-  citations: z.array(z.unknown()).nullish().transform(undefinedIfNull),
+  diagram: optionalString,
+  confidence: z.unknown().optional(),
+  citations: z.unknown().optional(),
 });
 
 /** Strip a wrapping markdown code fence (```json ... ```), if present. */
@@ -265,16 +276,41 @@ function tryParseJson(text: string): unknown | null {
   return null;
 }
 
-function coerceSections(raw: unknown[] | undefined): StructuredModelOutput["sections"] {
-  if (!raw) return undefined;
-  const sections: NonNullable<StructuredModelOutput["sections"]> = [];
-  for (const entry of raw) {
-    const parsed = tolerantSection.safeParse(entry);
-    if (parsed.success && (parsed.data.title.length > 0 || parsed.data.content.length > 0)) {
-      sections.push(parsed.data);
-    }
+type Sections = NonNullable<StructuredModelOutput["sections"]>;
+
+/** Longest heading a "Title: text" line may carry before it reads as a sentence. */
+const SECTION_TITLE_MAX = 60;
+
+/** One section from whatever a model sent for it: an object, or a "Title: text" line. */
+function coerceSection(entry: unknown): Sections[number] | null {
+  if (typeof entry === "string") {
+    const text = entry.trim();
+    const split = text.match(/^([^:\n]+):\s+([\s\S]+)$/);
+    const title = split?.[1]?.trim() ?? "";
+    if (split?.[2] && title.length <= SECTION_TITLE_MAX) return { title, content: split[2].trim() };
+    return text.length > 0 ? { title: "", content: text } : null;
   }
+  const parsed = tolerantSection.safeParse(entry);
+  if (!parsed.success) return null;
+  return parsed.data.title.length > 0 || parsed.data.content.length > 0 ? parsed.data : null;
+}
+
+/** Sections as the schema's array, or as a `{ title: text }` object (schema not enforced). */
+function coerceSections(raw: unknown): StructuredModelOutput["sections"] {
+  let entries: unknown[];
+  if (Array.isArray(raw)) entries = raw;
+  else if (raw !== null && typeof raw === "object") {
+    entries = Object.entries(raw).map(([title, content]) => ({ title, content }));
+  } else return undefined;
+  const sections = entries.map(coerceSection).filter((section): section is Sections[number] => section !== null);
   return sections.length > 0 ? sections : undefined;
+}
+
+/** A confidence as a number, or a numeric string; anything else is absent. */
+function coerceConfidence(raw: unknown): number | undefined {
+  const value = typeof raw === "string" && raw.trim().length > 0 ? Number(raw) : raw;
+  if (typeof value !== "number" || !Number.isFinite(value)) return undefined;
+  return Math.min(1, Math.max(0, value));
 }
 
 function coerceCode(raw: unknown): StructuredModelOutput["code"] {
@@ -282,8 +318,8 @@ function coerceCode(raw: unknown): StructuredModelOutput["code"] {
   return parsed.success ? parsed.data : undefined;
 }
 
-function coerceCitations(raw: unknown[] | undefined): StructuredModelOutput["citations"] {
-  if (!raw) return undefined;
+function coerceCitations(raw: unknown): StructuredModelOutput["citations"] {
+  if (!Array.isArray(raw)) return undefined;
   const citations: NonNullable<StructuredModelOutput["citations"]> = [];
   for (const entry of raw) {
     const parsed = tolerantCitation.safeParse(entry);
@@ -293,7 +329,54 @@ function coerceCitations(raw: unknown[] | undefined): StructuredModelOutput["cit
 }
 
 /** Read a parsed envelope object; null when it holds nothing showable. */
-function fromEnvelope(schemaId: ResponseSchemaId, json: object): StructuredModelOutput | null {
+/** Keys a model that ignores the schema uses for the answer itself. */
+const CONTENT_ALIASES: readonly string[] = ["answer", "response", "reply", "text", "message", "output"];
+
+/** The answer text out of whatever sits where `content` should be. */
+function textOf(value: unknown): string | undefined {
+  if (typeof value === "string") return value;
+  if (Array.isArray(value) && value.length > 0 && value.every((part) => typeof part === "string")) {
+    return value.join("\n\n");
+  }
+  if (value !== null && typeof value === "object" && !Array.isArray(value)) {
+    const inner = value as Record<string, unknown>;
+    for (const key of ["text", "content", "value"]) {
+      if (typeof inner[key] === "string") return inner[key];
+    }
+  }
+  return undefined;
+}
+
+/** Whether an object is one of Bluey's envelopes (or a schema-less attempt at one). */
+function isEnvelopeLike(json: unknown): json is Record<string, unknown> {
+  if (json === null || typeof json !== "object" || Array.isArray(json)) return false;
+  const record = json as Record<string, unknown>;
+  return (
+    textOf(record.content) !== undefined ||
+    Array.isArray(record.sections) ||
+    CONTENT_ALIASES.some((key) => typeof record[key] === "string")
+  );
+}
+
+/**
+ * Put the answer where the envelope expects it: `content` sent as a list of
+ * paragraphs or as `{ text }`, or the answer under another key (`answer`,
+ * `response`…), becomes a string `content`. Readable text is never rejected
+ * for being in the wrong place.
+ */
+function normaliseEnvelope(json: object): object {
+  const record = json as Record<string, unknown>;
+  const content = textOf(record.content);
+  if (content !== undefined && content.trim().length > 0) return { ...record, content };
+  for (const key of CONTENT_ALIASES) {
+    const alias = record[key];
+    if (typeof alias === "string" && alias.trim().length > 0) return { ...record, content: alias };
+  }
+  return record;
+}
+
+function fromEnvelope(schemaId: ResponseSchemaId, raw: object): StructuredModelOutput | null {
+  const json = normaliseEnvelope(raw);
   const parsed = tolerantOutput.safeParse(json);
   if (!parsed.success) return null;
   const data = parsed.data;
@@ -313,11 +396,17 @@ function fromEnvelope(schemaId: ResponseSchemaId, json: object): StructuredModel
   let salvaged = false;
   if (looksLikeStructuredJson(content)) {
     const inner = tryParseJson(stripWrappingFence(content));
-    if (inner !== null && typeof inner === "object") return fromEnvelope(schemaId, inner);
-    const innerContent = extractPartialStringField(stripWrappingFence(content), "content")?.trim();
-    if (!innerContent) return null;
-    content = innerContent;
-    salvaged = true;
+    if (isEnvelopeLike(inner)) return fromEnvelope(schemaId, inner);
+    if (inner !== null && typeof inner === "object") {
+      // JSON the answer is about (a config, a payload), not an envelope: shown
+      // as the code it is.
+      content = `\`\`\`json\n${stripWrappingFence(content)}\n\`\`\``;
+    } else {
+      const innerContent = extractPartialStringField(stripWrappingFence(content), "content")?.trim();
+      if (!innerContent) return null;
+      content = innerContent;
+      salvaged = true;
+    }
   }
 
   if (content.length === 0 && !sections) return null;
@@ -328,11 +417,81 @@ function fromEnvelope(schemaId: ResponseSchemaId, json: object): StructuredModel
     sections,
     code: coerceCode(data.code),
     diagram: data.diagram,
-    confidence:
-      typeof data.confidence === "number" ? Math.min(1, Math.max(0, data.confidence)) : undefined,
+    confidence: coerceConfidence(data.confidence),
     citations: coerceCitations(data.citations),
     ...(salvaged ? { salvaged } : {}),
   };
+}
+
+const ENVELOPE_FIELDS: readonly string[] = ["content", "sections", "responseType"];
+
+/** Every balanced `{…}` in the text, in order (prose around a reply may hold braces of its own). */
+function balancedObjects(text: string): string[] {
+  const found: string[] = [];
+  let from = 0;
+  while (from < text.length) {
+    const start = text.indexOf("{", from);
+    if (start === -1) break;
+    const object = extractFirstJsonObject(text.slice(start));
+    if (object) {
+      found.push(object);
+      from = start + object.length;
+    } else {
+      from = start + 1;
+    }
+  }
+  return found;
+}
+
+/** The first object in the text that parses as an envelope. */
+function embeddedEnvelope(text: string): object | null {
+  for (const candidate of balancedObjects(text)) {
+    for (const attempt of [candidate, repairTrailingCommas(candidate)]) {
+      try {
+        const parsed: unknown = JSON.parse(attempt);
+        if (isEnvelopeLike(parsed)) return parsed;
+      } catch {
+        // not JSON: try the next candidate
+      }
+    }
+  }
+  return null;
+}
+
+const FIELD_AFTER_CONTENT = /"\s*(?:,\s*"(?:responseType|title|sections|confidence|citations|diagram|code)"\s*:|\}\s*$)/g;
+
+/**
+ * `content` out of a finished envelope that does not parse because a quote
+ * inside the answer was left unescaped: the value ends at the last quote that
+ * is followed by another envelope field or the closing brace — not at the first
+ * quote, which cut the answer mid-sentence and showed it as complete.
+ */
+function contentByStructure(text: string): string | null {
+  const start = text.match(/"content"\s*:\s*"/);
+  if (!start || start.index === undefined) return null;
+  const from = start.index + start[0].length;
+  let end = -1;
+  for (const match of text.slice(from).matchAll(FIELD_AFTER_CONTENT)) end = from + (match.index ?? 0);
+  if (end <= from) return null;
+  const raw = text.slice(from, end).replace(/\\"/g, '"').replace(/"/g, '\\"');
+  try {
+    const value: unknown = JSON.parse(`"${raw}"`);
+    return typeof value === "string" ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * `{ "bluey_answer": { content, … } }` → the inner envelope: a model that is
+ * told the schema's name sometimes nests its reply under it.
+ */
+function unwrapSingleKey(json: unknown): unknown {
+  if (json === null || typeof json !== "object" || Array.isArray(json)) return json;
+  const values = Object.values(json);
+  const inner: unknown = values[0];
+  if (values.length !== 1 || inner === null || typeof inner !== "object" || Array.isArray(inner)) return json;
+  return ENVELOPE_FIELDS.some((field) => field in inner) ? inner : json;
 }
 
 /**
@@ -356,6 +515,11 @@ export function parseStructuredOutput(
   if (typeof json === "string" && looksLikeStructuredJson(json)) {
     json = tryParseJson(stripWrappingFence(json));
   }
+  // A reply wrapped in a one-element list.
+  if (Array.isArray(json) && json.length === 1) json = json[0];
+  json = unwrapSingleKey(json);
+  // Prose around the reply held a brace of its own: find the envelope itself.
+  if (!isEnvelopeLike(json)) json = embeddedEnvelope(unfenced) ?? json;
   if (json !== null && typeof json === "object") {
     const parsed = fromEnvelope(schemaId, json);
     if (parsed) return parsed;
@@ -365,7 +529,9 @@ export function parseStructuredOutput(
   if (looksLikeStructuredJson(unfenced)) {
     // Cut off by the budget or malformed past repair: the `content` string
     // streamed before the break is the answer so far.
-    const content = extractPartialStringField(unfenced, "content")?.trim();
+    const partial = extractPartialStringField(unfenced, "content")?.trim();
+    const whole = contentByStructure(unfenced)?.trim();
+    const content = whole && whole.length > (partial?.length ?? 0) ? whole : partial;
     if (!content) return null;
     const title = extractCompleteStringField(unfenced, "title")?.trim();
     return {
