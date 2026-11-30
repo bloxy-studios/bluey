@@ -40,6 +40,12 @@ function MarkdownCode({ className, children, ...props }: CodeProps) {
 const MARKDOWN_COMPONENTS = {
   code: MarkdownCode,
   pre: ({ children }: ComponentProps<"pre">) => <>{children}</>,
+  // A wide table scrolls inside its own box instead of dragging the thread sideways.
+  table: ({ children }: ComponentProps<"table">) => (
+    <div className="overflow-x-auto">
+      <table>{children}</table>
+    </div>
+  ),
   a: ({ href, children }: ComponentProps<"a">) => (
     <a
       href={href}
@@ -54,11 +60,20 @@ const MARKDOWN_COMPONENTS = {
 };
 
 const REMARK_PLUGINS = [remarkGfm];
+/**
+ * An image in an answer would be fetched from wherever the model (or a page it
+ * read) points — a request that can carry data out. Its alt text is shown instead.
+ */
+const DISALLOWED_ELEMENTS = ["img"];
 
 /** Parsing is the expensive part of a render: unchanged text is never parsed again (PERF-003). */
 const Markdown = memo(function Markdown({ content }: { content: string }) {
   return (
-    <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={MARKDOWN_COMPONENTS}>
+    <ReactMarkdown
+      remarkPlugins={REMARK_PLUGINS}
+      components={MARKDOWN_COMPONENTS}
+      disallowedElements={DISALLOWED_ELEMENTS}
+    >
       {content}
     </ReactMarkdown>
   );
@@ -90,9 +105,11 @@ function isCollapsible(responseType: ResponseType, section: ResponseSection): bo
 function HeadedSection({ section }: { section: ResponseSection }) {
   return (
     <section className="mt-3" data-testid="headed-section">
-      <h3 className="mb-1 mt-0 text-[11px] font-medium uppercase tracking-wide text-fg-subtle">
-        {section.title}
-      </h3>
+      {section.title ? (
+        <h3 className="mb-1 mt-0 text-[11px] font-medium uppercase tracking-wide text-fg-subtle">
+          {section.title}
+        </h3>
+      ) : null}
       <Markdown content={section.content} />
     </section>
   );

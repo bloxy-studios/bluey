@@ -53,3 +53,40 @@ describe("ResponseThread rendering (PERF-003)", () => {
     for (let i = 0; i < 10; i += 1) expect(parses.get(`answer ${i}`)).toBe(1);
   });
 });
+
+describe("a stream that fails after text was shown", () => {
+  beforeEach(async () => {
+    await setupMockApp();
+  });
+
+  it("keeps the streamed text on screen, with the error under it", () => {
+    render(
+      <TooltipProvider>
+        <ResponseThread onRetry={() => undefined} onRegenerate={() => undefined} />
+      </TooltipProvider>,
+    );
+    act(() => {
+      const generation = useChatStore.getState().begin("Why Acme?");
+      useChatStore.getState().applyDraft(generation, makeResponse({ id: "draft", content: "I want to work here because" }));
+      useChatStore.getState().fail(generation, {
+        kind: "network",
+        code: "network.timeout",
+        message: "The provider stopped sending the answer",
+        recoverable: true,
+        recovery: { type: "retry" },
+      });
+    });
+    expect(screen.getByText("I want to work here because")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /retry/i })).toBeInTheDocument();
+  });
+});
+
+describe("diagram links", () => {
+  it("makes links in a rendered diagram inert but keeps internal references", async () => {
+    const { withoutLinks } = await import("@/features/hud/svg-links");
+    const svg = `<svg><a xlink:href="https://evil.example/x" href='https://evil.example/y'><rect/></a><use href="#arrow"/></svg>`;
+    const safe = withoutLinks(svg);
+    expect(safe).not.toContain("evil.example");
+    expect(safe).toContain('href="#arrow"');
+  });
+});

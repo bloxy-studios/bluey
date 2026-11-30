@@ -12,7 +12,7 @@ import { useHudUiStore } from "@/stores/hudUiStore";
 import { useResearchStore } from "@/stores/researchStore";
 import { ResponseActions } from "./ResponseActions";
 import { ResponseView } from "./ResponseView";
-import { followScrollTop, offsetInScroller } from "./thread-scroll";
+import { followScrollTop, offsetInScroller, revealScrollTop } from "./thread-scroll";
 
 /** Streaming placeholder: what the pipeline is doing right now, incl. deep research. */
 function StreamingStatus() {
@@ -86,6 +86,18 @@ interface TurnProps {
   onRegenerate: (turnId: string) => void;
 }
 
+/** Within this distance of the end the ↓ button hides and scrolling down resumes the follow. */
+const NEAR_BOTTOM_PX = 48;
+
+/** Smooth, unless the user asked for reduced motion (the setting, else the system). */
+function scrollBehavior(): ScrollBehavior {
+  const setting = document.documentElement.dataset.reducedMotion;
+  if (setting === "true") return "auto";
+  if (setting === "false") return "smooth";
+  const reduce = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
+  return reduce ? "auto" : "smooth";
+}
+
 /** Finished turns keep their identity in the store, so only the streaming turn re-renders (PERF-003). */
 const Turn = memo(function Turn({ turn, isLast, onRetry, onRegenerate }: TurnProps) {
   const streaming = turn.status === "streaming";
@@ -101,7 +113,13 @@ const Turn = memo(function Turn({ turn, isLast, onRetry, onRegenerate }: TurnPro
         <PromptPill label={turn.promptLabel} />
       )}
       {turn.error ? (
-        <ErrorBanner error={turn.error} onRetry={retry} compact />
+        <>
+          {/* Text that streamed before the failure stays readable; the error goes under it. */}
+          {turn.response && turn.response.content.trim().length > 0 ? (
+            <ResponseView response={turn.response} streaming={false} />
+          ) : null}
+          <ErrorBanner error={turn.error} onRetry={retry} compact />
+        </>
       ) : turn.response ? (
         <>
           <ResponseView response={turn.response} streaming={streaming} />
@@ -114,6 +132,10 @@ const Turn = memo(function Turn({ turn, isLast, onRetry, onRegenerate }: TurnPro
           ) : null}
           {turn.status === "done" && isLast ? (
             <ResponseActions response={turn.response} onRegenerate={regenerate} />
+          ) : null}
+          {turn.status === "cancelled" ? (
+            // A stopped answer must not read as a finished one.
+            <div className="text-[13px] text-fg-subtle">Stopped.</div>
           ) : null}
         </>
       ) : streaming ? (
@@ -141,67 +163,120 @@ export function ResponseThread({ onRetry, onRegenerate }: ResponseThreadProps) {
   const contentRef = useRef<HTMLDivElement | null>(null);
   const followedTurnRef = useRef<string | undefined>(undefined);
   const [atBottom, setAtBottom] = useState(true);
-  const atBottomRef = useRef(true);
-
-  const scrollToBottom = useCallback((smooth = true) => {
-    const el = scrollRef.current;
-    if (!el) return;
-    el.scrollTo({ top: el.scrollHeight, behavior: smooth ? "smooth" : "auto" });
-  }, []);
+  /** Following the newest text: on until the user scrolls up, back on at the bottom / ↓ / a new turn. */
+  const followingRef = useRef(true);
+  const lastTopRef = useRef(0);
+  /** Where our own last scroll went, so its scroll event is not read as the user's. */
+  const ownTopRef = useRef<number | null>(null);
 
   const handleScroll = useCallback(() => {
     const el = scrollRef.current;
     if (!el) return;
-    const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 48;
-    atBottomRef.current = nearBottom;
-    setAtBottom(nearBottom);
+    const top = el.scrollTop;
+    const fromBottom = el.scrollHeight - top - el.clientHeight;
+    const previous = lastTopRef.current;
+    lastTopRef.current = top;
+    const ours = ownTopRef.current !== null && Math.abs(top - ownTopRef.current) < 2;
+    if (!ours) {
+      // Intent, not distance: any move up stops the follow — even one inside the
+      // near-bottom band — and coming back down to the bottom resumes it.
+      if (top < previous - 1 && fromBottom > 1) followingRef.current = false;
+      else if (top > previous && fromBottom < NEAR_BOTTOM_PX) followingRef.current = true;
+    }
+    setAtBottom(fromBottom < NEAR_BOTTOM_PX);
   }, []);
 
-  // A new turn scrolls its top into view; the stream is followed while the
-  // user is at the bottom, but never past the turn's first line (UX-027). One
-  // layout read per frame, not one per streamed draft (PERF-003).
-  const lastTurnId = turns[turns.length - 1]?.id;
-  const lastContent = turns[turns.length - 1]?.response?.content;
-  useEffect(() => {
-    const isNewTurn = followedTurnRef.current !== lastTurnId;
-    if (!isNewTurn && !atBottomRef.current) return;
-    followedTurnRef.current = lastTurnId;
-    const frame = requestAnimationFrame(() => {
+  const scrollTo = useCallback(
+    (top: number, smooth = false) => {
       const el = scrollRef.current;
-      const turnEl = contentRef.current?.lastElementChild;
-      if (!el || !(turnEl instanceof HTMLElement)) return;
-      const view = {
-        scrollTop: isNewTurn ? 0 : el.scrollTop,
-        scrollHeight: el.scrollHeight,
-        clientHeight: el.clientHeight,
-      };
-      el.scrollTo({ top: followScrollTop(view, offsetInScroller(el, turnEl)), behavior: "auto" });
+      if (!el) return;
+      ownTopRef.current = top;
+      el.scrollTo({ top, behavior: smooth ? scrollBehavior() : "auto" });
+      lastTopRef.current = el.scrollTop;
       handleScroll();
-    });
-    return () => cancelAnimationFrame(frame);
-  }, [lastTurnId, lastContent, handleScroll]);
+    },
+    [handleScroll],
+  );
 
-  // Asked to see the newest turn (⌘⇧↵ while its live suggestion streams): its top comes into view.
-  const revealRequest = useHudUiStore((s) => s.revealRequest);
-  useEffect(() => {
-    if (revealRequest === 0) return;
-    const frame = requestAnimationFrame(() => {
+  const followBottom = useCallback(() => {
+    const el = scrollRef.current;
+    if (el) scrollTo(followScrollTop(el));
+  }, [scrollTo]);
+
+  /** The newest turn's first line at the top (a finished answer is read from its start). */
+  const revealTurn = useCallback(
+    (smooth: boolean) => {
       const el = scrollRef.current;
       const turnEl = contentRef.current?.lastElementChild;
       if (!el || !(turnEl instanceof HTMLElement)) return;
       const view = { scrollTop: 0, scrollHeight: el.scrollHeight, clientHeight: el.clientHeight };
-      el.scrollTo({ top: followScrollTop(view, offsetInScroller(el, turnEl)), behavior: "smooth" });
-      handleScroll();
+      scrollTo(revealScrollTop(view, offsetInScroller(el, turnEl)), smooth);
+    },
+    [scrollTo],
+  );
+
+  /** ↓ button: back to the newest text, and following again if it is still streaming. */
+  const resumeFollow = useCallback(() => {
+    followingRef.current = true;
+    followBottom();
+  }, [followBottom]);
+
+  // The newest text stays in view: a new turn and every streamed draft scroll to
+  // the bottom, unless the user scrolled up to re-read. An answer that arrives
+  // complete (a prepared suggestion, an undone clear) opens at its first line.
+  // One layout read per frame, not one per draft (PERF-003).
+  const lastTurn = turns[turns.length - 1];
+  const lastTurnId = lastTurn?.id;
+  const lastTurnStreaming = lastTurn?.status === "streaming";
+  useEffect(() => {
+    const isNewTurn = followedTurnRef.current !== lastTurnId;
+    if (!isNewTurn && !followingRef.current) {
+      // Not following: the text grew below the view, so the ↓ button must show.
+      const idle = requestAnimationFrame(handleScroll);
+      return () => cancelAnimationFrame(idle);
+    }
+    followedTurnRef.current = lastTurnId;
+    const arrivedComplete = isNewTurn && !lastTurnStreaming;
+    followingRef.current = !arrivedComplete;
+    const frame = requestAnimationFrame(() => (arrivedComplete ? revealTurn(false) : followBottom()));
+    return () => cancelAnimationFrame(frame);
+    // The whole turn: a draft, its sections, an error or the actions row all change the height.
+  }, [lastTurnId, lastTurn, lastTurnStreaming, followBottom, revealTurn, handleScroll]);
+
+  // Height that changes without a store write: syntax highlighting and diagrams
+  // (content), the transcript strip or a notice taking room from the thread (viewport).
+  useEffect(() => {
+    const content = contentRef.current;
+    const scroller = scrollRef.current;
+    if (!content || !scroller || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => {
+      if (followingRef.current) followBottom();
+      else handleScroll();
+    });
+    observer.observe(content);
+    observer.observe(scroller);
+    return () => observer.disconnect();
+  }, [followBottom, handleScroll]);
+
+  // Asked to see the newest turn (⌘⇧↵ while its live suggestion streams): a
+  // streaming one is followed, a finished one is shown from its first line.
+  const revealRequest = useHudUiStore((s) => s.revealRequest);
+  useEffect(() => {
+    if (revealRequest === 0) return;
+    const frame = requestAnimationFrame(() => {
+      const streaming = useChatStore.getState().turns.at(-1)?.status === "streaming";
+      if (streaming) resumeFollow();
+      else revealTurn(true);
     });
     return () => cancelAnimationFrame(frame);
-  }, [revealRequest, handleScroll]);
+  }, [revealRequest, resumeFollow, revealTurn]);
 
   // Global scroll shortcuts (⌥⌘↑ / ⌥⌘↓ by default, forwarded by the backend).
   useEffect(() => {
     return eventBus.on("panel.scroll", ({ direction }) => {
       const el = scrollRef.current;
       if (!el) return;
-      el.scrollBy({ top: direction === "down" ? 160 : -160, behavior: "smooth" });
+      el.scrollBy({ top: direction === "down" ? 160 : -160, behavior: scrollBehavior() });
     });
   }, []);
 
@@ -235,7 +310,7 @@ export function ResponseThread({ onRetry, onRegenerate }: ResponseThreadProps) {
         <button
           type="button"
           aria-label="Scroll to bottom"
-          onClick={() => scrollToBottom()}
+          onClick={resumeFollow}
           className="absolute bottom-3 right-4 flex size-9 items-center justify-center rounded-full bg-hud-chip text-fg shadow-lg shadow-black/25 backdrop-blur transition-colors hover:bg-fg/20 motion-safe:animate-fade-in"
         >
           <ArrowDown className="size-4" aria-hidden />
